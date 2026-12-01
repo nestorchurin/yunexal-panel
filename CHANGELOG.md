@@ -22,9 +22,12 @@
 - **fix(xss):** hardened `escHtml`/`escAttr` and eliminated inline `onclick` interpolation of dynamic strings across `admin.js`, `dashboard.js`, `schedules.js`, `backups.js`, `networking.js`, and `server_card.html`.
 
 ### Added
+- **feat(ui):** rewrote the entire web interface in **React + TypeScript + Vite** (`frontend/`) with an Industrial Control Plane visual system (matte graphite surfaces, 1px borders, tabular monospace telemetry, functional signal colors only, zero external CDNs), compiled into the single Rust binary via `rust-embed` (`static/dist/`).
+- **feat(sdk):** added official zero-dependency TypeScript SDK (`sdk/ts/`, `@yunexal/panel-sdk`), live OpenAPI 3.1 schema (`GET /api/openapi.json`), stateless Bearer / `X-API-Key` authentication with optional `X-Act-As` RBAC scoping, and JSON endpoints (`/api/meta`, `/api/me`, `/api/auth/login`, `/api/auth/logout`, `/api/servers/{id}`, `/api/servers/{id}/networking`, `/api/servers/{id}/files/read`, `/api/servers/create`, `/api/admin/bootstrap`, `/api/admin/users`, `/api/admin/servers/{id}`).
+- **feat(distro):** added Alpine Linux + static musl + OpenRC packaging (`distro/alpine/`: OpenRC init script, nginx config, `APKBUILD`, `install-alpine.sh`, and `build-alpine-bundle.sh`).
 - **feat(notifications):** implemented real webhook notification delivery (Discord / Slack / custom JSON) for `notifications_on_user_create`, plus background monitor driving `notifications_on_server_down` (60 s poll) and `notifications_on_disk_high` (≥ 90%, 6 h cooldown).
-- **ci:** added GitHub Actions CI (`cargo test --locked`, `cargo clippy --all-targets --locked`) and automated static musl release workflow with `SHA256SUMS.txt`.
-- **test:** added 15 unit tests and 8 end-to-end HTTP integration tests covering RBAC, privilege boundaries, audit IP privacy, service-login, DB integrity fail-closed, SSRF, SFTP, backup validation, and path confinement.
+- **ci:** added GitHub Actions CI (`frontend` + `sdk/ts` build, `cargo test --locked`, `cargo clippy --all-targets --locked`) and automated static musl release workflow with `SHA256SUMS.txt`.
+- **test:** added 15 unit tests and 10 end-to-end HTTP integration tests covering RBAC, privilege boundaries, embedded SPA CSP nonce injection, JSON auth, stateless SDK API key + `X-Act-As`, OpenAPI 3.1, audit IP privacy, service-login, DB integrity fail-closed, SSRF, SFTP, backup validation, and path confinement.
 
 ### Fixed
 - **fix(db):** enabled SQLite `PRAGMA foreign_keys = ON` and 5 s busy timeout; transactionally cleaned dependent tables on server deletion; made `POST /api/admin/db-integrity` fail closed (503) if Docker is unreachable so a daemon outage cannot wipe the `servers` table.

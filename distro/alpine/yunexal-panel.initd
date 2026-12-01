@@ -1,0 +1,36 @@
+#!/sbin/openrc-run
+
+name="yunexal-panel"
+description="Yunexal Panel Docker control plane"
+
+YUNEXAL_HOME="${YUNEXAL_HOME:-/opt/yunexal-panel}"
+YUNEXAL_ENV="${YUNEXAL_ENV:-${YUNEXAL_HOME}/.env}"
+YUNEXAL_LOG="${YUNEXAL_LOG:-/var/log/yunexal-panel.log}"
+
+command="${YUNEXAL_HOME}/yunexal-panel"
+directory="${YUNEXAL_HOME}"
+pidfile="/run/${RC_SVCNAME}.pid"
+command_background="yes"
+output_log="${YUNEXAL_LOG}"
+error_log="${YUNEXAL_LOG}"
+
+depend() {
+    need net localmount docker
+    after firewall
+}
+
+start_pre() {
+    if [ ! -x "${command}" ]; then
+        eerror "Binary not found or not executable: ${command}"
+        return 1
+    fi
+    if [ ! -f "${YUNEXAL_ENV}" ]; then
+        eerror "Environment file missing: ${YUNEXAL_ENV} (run ${YUNEXAL_HOME}/yunexal-setup first)"
+        return 1
+    fi
+    checkpath -f -m 0640 "${YUNEXAL_LOG}"
+    set -a
+    # shellcheck disable=SC1090
+    . "${YUNEXAL_ENV}"
+    set +a
+}

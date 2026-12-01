@@ -1,0 +1,35 @@
+# Maintainer: Nestor Churin <nestor@yunexal.dev>
+pkgname=yunexal-panel
+pkgver=0.6.0_beta1
+_srcver=0.6.0-beta.1
+pkgrel=0
+pkgdesc="Single-binary Docker control plane with embedded React/TypeScript UI and SDK"
+url="https://github.com/nestorchurin/yunexal-panel"
+arch="x86_64 aarch64"
+license="MIT"
+depends="docker iproute2 util-linux coreutils ca-certificates"
+makedepends="cargo rust nodejs npm"
+subpackages="$pkgname-openrc"
+source="$pkgname-$_srcver.tar.gz::https://github.com/nestorchurin/yunexal-panel/archive/refs/tags/v$_srcver.tar.gz"
+builddir="$srcdir/$pkgname-$_srcver"
+options="!check net"
+
+build() {
+	cd "$builddir/frontend"
+	npm ci
+	npm run build
+
+	cd "$builddir"
+	cargo build --release --locked --bin yunexal-panel --bin yunexal-setup
+}
+
+package() {
+	install -Dm755 "$builddir/target/release/yunexal-panel" \
+		"$pkgdir/opt/yunexal-panel/yunexal-panel"
+	install -Dm755 "$builddir/target/release/yunexal-setup" \
+		"$pkgdir/opt/yunexal-panel/yunexal-setup"
+	install -Dm644 "$builddir/distro/alpine/nginx-yunexal.conf" \
+		"$pkgdir/etc/nginx/http.d/yunexal-panel.conf"
+	install -Dm755 "$builddir/distro/alpine/yunexal-panel.initd" \
+		"$pkgdir/etc/init.d/yunexal-panel"
+}

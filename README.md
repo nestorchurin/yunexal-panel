@@ -2,8 +2,7 @@
 
 > **v0.6.0-beta.1 (Open Beta)** — Self-hosted server management platform built on Docker.
 
-Built with **Rust + Axum**, **SQLite**, and **Bollard** (Docker SDK).  
-Templates and static assets are compiled into a single binary — no external runtime files needed.
+Built with **Rust + Axum**, **SQLite**, **Bollard** (Docker SDK), and an embedded **React + TypeScript** SPA compiled into a single static musl binary. No external CDN or runtime web assets are required.
 
 ---
 
@@ -154,10 +153,21 @@ Templates and static assets are compiled into a single binary — no external ru
 - Per-device logout without affecting other sessions; current session is protected from remote logout
 - Session cookies carry a password-hash stamp — stale cookies trigger automatic re-login
 
-### API Access
-- Service API key stored in panel settings (or `YUNEXAL_API_KEY` / `PANEL_API_KEY` env vars)
-- `POST /api/auth/service-login` — exchange API key for a standard session cookie;
-  third-party services can then call all panel API endpoints without browser login
+### API Access & TypeScript SDK
+- Service API key stored in `panel_settings.service_api_key` (or `YUNEXAL_API_KEY` / `PANEL_API_KEY` env vars)
+- Stateless authentication on every `/api/*` endpoint via `Authorization: Bearer <key>` or `X-API-Key: <key>`
+- Optional `X-Act-As: <username|uid>` header scopes API calls to a specific user's RBAC role
+- Live OpenAPI 3.1 specification at `GET /api/openapi.json`
+- Official zero-dependency TypeScript SDK in [`sdk/ts/`](sdk/ts/README.md) (`@yunexal/panel-sdk`) covering HTTP endpoints, chunked uploads, and WebSocket console/telemetry streams
+- Legacy cookie-exchange endpoint `POST /api/auth/service-login` remains supported
+
+### Alpine + musl + OpenRC Distribution
+- Packaging scripts and service definitions live in `distro/alpine/`:
+  - `distro/alpine/yunexal-panel.initd` — OpenRC service (`need net localmount docker`)
+  - `distro/alpine/nginx-yunexal.conf` — WebSocket + unlimited upload reverse proxy
+  - `distro/alpine/install-alpine.sh` — idempotent Alpine installer
+  - `distro/alpine/build-alpine-bundle.sh` — builds the React/TS SPA, static musl binaries, and `out/yunexal-panel-alpine-openrc-x86_64.tar.gz`
+  - `distro/alpine/APKBUILD` — Alpine package build recipe
 
 ### Authentication & Security
 - Session-based login with **encrypted private cookies** (AES-GCM via axum-extra)
@@ -171,10 +181,10 @@ Templates and static assets are compiled into a single binary — no external ru
 - `X-Forwarded-For` / `X-Real-IP` trusted only from local/private proxy addresses
 
 ### UI / UX
-- Responsive **Bootstrap 5** dark-mode layout
-- **AMOLED mode** — pure-black theme for mobile OLED screens with auto-fullscreen
-- **PWA** — `manifest.json` + service worker for installable web app
-- Load-time footer badge (seconds) on every page
+- Industrial Control Plane SPA written in **React 18 + TypeScript + Vite** (`frontend/`)
+- Matte graphite surfaces, 1px hairline structure, tabular monospace telemetry, and functional signal colors only
+- Persistent command rail, `Ctrl+K` quick jump palette, inline xterm.js terminal, SVG telemetry sparklines, and mobile rail drawer
+- Zero external CDN dependencies; strict per-request CSP nonce injected by Axum into the embedded `static/dist/index.html`
 
 ---
 
@@ -398,20 +408,21 @@ Additional users and all panel settings are managed from the Admin Panel at `/ad
 
 ## Building from Source
 
-Requires **Rust 1.85+** — install via [rustup.rs](https://rustup.rs).
+Requires **Node.js 20+** (for the embedded TypeScript UI and SDK) and **Rust 1.85+** (via [rustup.rs](https://rustup.rs)).
 
 ```bash
 git clone https://github.com/nestorchurin/yunexal-panel.git
 cd yunexal-panel
+
+# 1. Build the embedded React + TypeScript UI into static/dist/
+cd frontend && npm ci && npm run build && cd ..
+
+# 2. Typecheck the TypeScript SDK
+cd sdk/ts && npx --prefix ../../frontend tsc -p tsconfig.json && cd ../..
+
+# 3. Build Rust binaries (or static musl + Alpine OpenRC bundle)
 cargo build --release
-
-# Musl-only release artifacts for x86_64 (no glibc loader)
-cargo build --release --target x86_64-unknown-linux-musl --bin yunexal-panel --bin yunexal-setup
-
-# Interactive setup (Docker, .env, root user, optional OpenRC/systemd service)
-sudo ./target/release/yunexal-setup
-
-./target/release/yunexal-panel
+./distro/alpine/build-alpine-bundle.sh
 ```
 
 ---
@@ -482,14 +493,14 @@ static/                   # CSS, JS, icons — compiled into binary via rust-emb
 | Database | SQLite via [SQLx](https://github.com/launchbadge/sqlx) 0.9 (WAL mode, FK enforced) |
 | HTTP client | [reqwest](https://github.com/seanmonstar/reqwest) |
 | Templates | [Askama](https://github.com/djc/askama) 0.16 — compiled into binary |
-| Static assets | [rust-embed](https://github.com/pyros2097/rust-embed) — compiled into binary |
+| Static assets | [rust-embed](https://github.com/pyros2097/rust-embed) — embeds Vite SPA (`static/dist/`) into binary |
 | Password hashing | [Argon2](https://github.com/RustCrypto/password-hashes) (Argon2id) |
 | Session cookies | [axum-extra](https://docs.rs/axum-extra) private cookies (AES-GCM) |
 | Concurrent maps | [DashMap](https://github.com/xacrimon/dashmap) — L7 per-IP counters |
-| Frontend | Bootstrap 5 · vanilla JS |
-| Terminal | [xterm.js](https://xtermjs.org) with FitAddon |
-| Charts | [Chart.js](https://www.chartjs.org) |
-| Code editors | [Ace](https://ace.c9.io) (file editor) · [Monaco](https://microsoft.github.io/monaco-editor/) (YAML / compose) |
+| Frontend | React 18 · TypeScript · Vite · Lucide icons |
+| SDK | `@yunexal/panel-sdk` (zero-dependency TypeScript client + OpenAPI 3.1) |
+| Terminal | [@xterm/xterm](https://xtermjs.org) with FitAddon (bundled locally) |
+| Telemetry | Lightweight inline SVG sparklines |
 
 ---
 
