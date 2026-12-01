@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::Result;
 use russh::server::{Auth, Msg, Server as RusshServer, Session};
@@ -12,14 +13,18 @@ use sqlx::SqlitePool;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
-use crate::{db, docker};
+use crate::state::{LoginAttempts, LOGIN_WINDOW_SECS, MAX_LOGIN_ATTEMPTS};
+use crate::{db, docker, password};
 
 // ── SSH session (per connection) ──────────────────────────────────────────────
 
 struct SshSession {
     pool: SqlitePool,
     docker: bollard::Docker,
+    login_attempts: LoginAttempts,
+    remote_ip: String,
     volume_path: Option<PathBuf>,
+    can_write: bool,
     channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
 }
 
@@ -27,32 +32,124 @@ impl SshSession {
     async fn take_channel(&mut self, id: ChannelId) -> Option<Channel<Msg>> {
         self.channels.lock().await.remove(&id)
     }
+
+    fn is_ip_locked(&self) -> bool {
+        if let Some(entry) = self.login_attempts.get(&self.remote_ip) {
+            let (count, last) = entry.value();
+            if *count >= MAX_LOGIN_ATTEMPTS {
+                return Instant::now().duration_since(*last).as_secs() <= LOGIN_WINDOW_SECS;
+            }
+        }
+        false
+    }
+
+    fn record_failed(&self) -> bool {
+        let now = Instant::now();
+        if self.login_attempts.len() >= 256 {
+            self.login_attempts
+                .retain(|_, (_, last)| now.duration_since(*last).as_secs() <= LOGIN_WINDOW_SECS);
+        }
+        let mut entry = self
+            .login_attempts
+            .entry(self.remote_ip.clone())
+            .or_insert((0, now));
+        let (count, last) = entry.value_mut();
+        if now.duration_since(*last).as_secs() > LOGIN_WINDOW_SECS {
+            *count = 1;
+            *last = now;
+        } else {
+            *count += 1;
+            *last = now;
+        }
+        *count >= MAX_LOGIN_ATTEMPTS
+    }
+
+    fn clear_attempts(&self) {
+        self.login_attempts.remove(&self.remote_ip);
+    }
 }
 
 impl russh::server::Handler for SshSession {
     type Error = anyhow::Error;
 
-    async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+    async fn auth_password(&mut self, user: &str, pw: &str) -> Result<Auth, Self::Error> {
+        if self.is_ip_locked() {
+            warn!("SFTP auth rate-limited for IP {}", self.remote_ip);
+            let _ = db::audit_log(
+                &self.pool,
+                user,
+                "sftp.login_locked",
+                "",
+                "",
+                &self.remote_ip,
+                "sftp",
+            )
+            .await;
+            return Ok(Auth::reject());
+        }
+
         let Some((server_id_str, username)) = user.split_once('.') else {
+            password::verify_dummy_async(pw.to_string()).await;
+            self.record_failed();
             return Ok(Auth::reject());
         };
         let Ok(server_id) = server_id_str.parse::<i64>() else {
+            password::verify_dummy_async(pw.to_string()).await;
+            self.record_failed();
             return Ok(Auth::reject());
         };
 
         let info = match db::get_sftp_auth_info(&self.pool, server_id, username).await {
             Ok(Some(i)) => i,
-            Ok(None) => return Ok(Auth::reject()),
+            Ok(None) => {
+                password::verify_dummy_async(pw.to_string()).await;
+                self.record_failed();
+                let _ = db::audit_log(
+                    &self.pool,
+                    username,
+                    "sftp.login_failed",
+                    &format!("#{}", server_id),
+                    "unknown_user_or_server",
+                    &self.remote_ip,
+                    "sftp",
+                )
+                .await;
+                return Ok(Auth::reject());
+            }
             Err(e) => {
                 warn!("SFTP auth DB error: {e}");
                 return Ok(Auth::reject());
             }
         };
 
-        if !info.has_access {
+        if !info.can_read {
+            password::verify_dummy_async(pw.to_string()).await;
+            self.record_failed();
+            let _ = db::audit_log(
+                &self.pool,
+                username,
+                "sftp.login_failed",
+                &format!("#{}", server_id),
+                "no_files_permission",
+                &self.remote_ip,
+                "sftp",
+            )
+            .await;
             return Ok(Auth::reject());
         }
-        if !crate::password::verify(password, &info.password_hash) {
+
+        if !password::verify_async(pw.to_string(), info.password_hash.clone()).await {
+            self.record_failed();
+            let _ = db::audit_log(
+                &self.pool,
+                username,
+                "sftp.login_failed",
+                &format!("#{}", server_id),
+                "bad_password",
+                &self.remote_ip,
+                "sftp",
+            )
+            .await;
             return Ok(Auth::reject());
         }
 
@@ -63,8 +160,20 @@ impl russh::server::Handler for SshSession {
                 return Ok(Auth::reject());
             }
         };
+        self.clear_attempts();
         self.volume_path = Some(docker::volume_dir_to_path(&volume_dir));
-        info!("SFTP auth ok: {username} → server {server_id}");
+        self.can_write = info.can_write;
+        let _ = db::audit_log(
+            &self.pool,
+            username,
+            "sftp.login",
+            &format!("#{}", server_id),
+            if info.can_write { "rw" } else { "ro" },
+            &self.remote_ip,
+            "sftp",
+        )
+        .await;
+        info!("SFTP auth ok: {username} → server {server_id} (write={})", info.can_write);
         Ok(Auth::Accept)
     }
 
@@ -104,7 +213,7 @@ impl russh::server::Handler for SshSession {
         };
 
         session.channel_success(channel_id)?;
-        let sftp_session = session::SftpSession::new(volume_path);
+        let sftp_session = session::SftpSession::new(volume_path, self.can_write);
         tokio::spawn(async move {
             russh_sftp::server::run(channel.into_stream(), sftp_session).await;
         });
@@ -117,16 +226,23 @@ impl russh::server::Handler for SshSession {
 struct SftpServerFactory {
     pool: SqlitePool,
     docker: bollard::Docker,
+    login_attempts: LoginAttempts,
 }
 
 impl RusshServer for SftpServerFactory {
     type Handler = SshSession;
 
-    fn new_client(&mut self, _addr: Option<SocketAddr>) -> Self::Handler {
+    fn new_client(&mut self, addr: Option<SocketAddr>) -> Self::Handler {
+        let remote_ip = addr
+            .map(|a| a.ip().to_string())
+            .unwrap_or_else(|| "unknown".to_string());
         SshSession {
             pool: self.pool.clone(),
             docker: self.docker.clone(),
+            login_attempts: self.login_attempts.clone(),
+            remote_ip,
             volume_path: None,
+            can_write: false,
             channels: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -134,7 +250,13 @@ impl RusshServer for SftpServerFactory {
 
 // ── Public entry point ────────────────────────────────────────────────────────
 
-pub async fn start(pool: SqlitePool, docker: bollard::Docker, port: u16, host_key_pem: String) -> Result<()> {
+pub async fn start(
+    pool: SqlitePool,
+    docker: bollard::Docker,
+    login_attempts: LoginAttempts,
+    port: u16,
+    host_key_pem: String,
+) -> Result<()> {
     let private_key = russh::keys::PrivateKey::from_openssh(&host_key_pem)
         .map_err(|e| anyhow::anyhow!("SFTP host key parse error: {e}"))?;
 
@@ -145,7 +267,11 @@ pub async fn start(pool: SqlitePool, docker: bollard::Docker, port: u16, host_ke
         ..Default::default()
     });
 
-    let mut factory = SftpServerFactory { pool, docker };
+    let mut factory = SftpServerFactory {
+        pool,
+        docker,
+        login_attempts,
+    };
     info!("SFTP server listening on 0.0.0.0:{port}");
     factory.run_on_address(config, ("0.0.0.0", port)).await?;
     Ok(())

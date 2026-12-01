@@ -1011,9 +1011,13 @@ fn step_env(dir: &Path, real_user: &str) -> Result<()> {
 
         // Set ownership and permissions
         let _ = std::process::Command::new("chown")
-            .args([&format!("{}:{}", real_user, real_user), env_path.to_str().unwrap()])
+            .arg(format!("{}:{}", real_user, real_user))
+            .arg(&env_path)
             .status();
-        let _ = std::process::Command::new("chmod").args(["600", env_path.to_str().unwrap()]).status();
+        let _ = std::process::Command::new("chmod")
+            .arg("600")
+            .arg(&env_path)
+            .status();
 
         ok!(".env written (port {}, fresh COOKIE_SECRET).", port);
         Ok(())

@@ -58,6 +58,7 @@ const ROLE_GROUPS: &[(&str, &[&str])] = &[
             "users.manage",
             "roles.manage",
             "audit.read",
+            "audit.view_ip",
             "panel.update",
             "panel.settings",
             "storage.manage",
@@ -196,7 +197,17 @@ async fn build_admin_template(state: &AppState, tab: String, username: String, n
         .map(|kb| format!("{:.1} MB", kb as f64 / 1024.0))
         .unwrap_or_else(|| "N/A".to_string());
 
-    let users = match db::list_users(&state.db).await {
+    let auth_role = db::find_user_by_username(&state.db, &username)
+        .await
+        .ok()
+        .flatten()
+        .map(|u| u.role)
+        .unwrap_or_else(|| "user".to_string());
+
+    let can_view_users = auth::role_has_read_permission(state, &auth_role, "tab.users").await
+        || auth::role_has_read_permission(state, &auth_role, "users.manage").await;
+
+    let all_users: Vec<UserInfo> = match db::list_users(&state.db).await {
         Ok(u) => u
             .into_iter()
             .map(|u| UserInfo {
@@ -214,7 +225,8 @@ async fn build_admin_template(state: &AppState, tab: String, username: String, n
         }
     };
 
-    let users_count = users.len();
+    let users_count = all_users.len();
+    let users = if can_view_users { all_users } else { vec![] };
 
     let (kernel_version, host_uptime, host_load_avg) = host_proc_info().await;
     let (host_ram_used_gb, host_ram_total_gb, host_swap_used_gb, host_swap_total_gb) = host_mem_info().await;
@@ -232,13 +244,6 @@ async fn build_admin_template(state: &AppState, tab: String, username: String, n
             c.owner = owner.clone();
         }
     }
-
-    let auth_role = db::find_user_by_username(&state.db, &username)
-        .await
-        .ok()
-        .flatten()
-        .map(|u| u.role)
-        .unwrap_or_else(|| "user".to_string());
 
     let mut role_colors = std::collections::HashMap::<String, String>::new();
     match db::list_roles(&state.db).await {
@@ -324,8 +329,16 @@ async fn build_admin_template(state: &AppState, tab: String, username: String, n
             if v.is_empty() { "2022".into() } else { v }
         },
         notifications_enabled: db::get_panel_setting_bool(&state.db, "notifications_enabled").await,
-        notifications_webhook_url: db::get_panel_setting(&state.db, "notifications_webhook_url").await,
-        notifications_email_to: db::get_panel_setting(&state.db, "notifications_email_to").await,
+        notifications_webhook_url: if auth_role == "root" {
+            db::get_panel_setting(&state.db, "notifications_webhook_url").await
+        } else {
+            String::new()
+        },
+        notifications_email_to: if auth_role == "root" {
+            db::get_panel_setting(&state.db, "notifications_email_to").await
+        } else {
+            String::new()
+        },
         notifications_on_server_down: db::get_panel_setting_bool(&state.db, "notifications_on_server_down").await,
         notifications_on_disk_high: db::get_panel_setting_bool(&state.db, "notifications_on_disk_high").await,
         notifications_on_user_create: db::get_panel_setting_bool(&state.db, "notifications_on_user_create").await,
@@ -478,7 +491,7 @@ pub async fn admin_page(
         .map(|u| u.role)
         .unwrap_or_else(|| "user".to_string());
     let next_tab = first_allowed_admin_tab(&state, &role).await;
-    Redirect::permanent(&format!("/admin/{}", next_tab))
+    Redirect::to(&format!("/admin/{}", next_tab))
 }
 
 pub async fn admin_tab_page(
@@ -511,8 +524,14 @@ pub async fn admin_tab_page(
 
 // ── Docker helpers ───────────────────────────────────────────────────────────
 
-pub async fn admin_stop_all(State(state): State<AppState>, addr: ConnectInfo<SocketAddr>, headers: HeaderMap) -> impl IntoResponse {
+pub async fn admin_stop_all(
+    State(state): State<AppState>,
+    jar: PrivateCookieJar,
+    addr: ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     let ip = auth::client_ip(&headers, addr);
+    let actor = auth::session_username(&jar).unwrap_or_else(|| "admin".to_string());
     let containers = match docker::list_containers(&state.docker).await {
         Ok(c) => c,
         Err(e) => {
@@ -525,7 +544,7 @@ pub async fn admin_stop_all(State(state): State<AppState>, addr: ConnectInfo<Soc
             error!("admin_stop_all: failed to stop {}: {}", c.id, e);
         }
     }
-    let _ = db::audit_log(&state.db, "admin", "admin.stop_all", "", &format!("{} containers", containers.len()), &ip, &auth::user_agent(&headers)).await;
+    let _ = db::audit_log(&state.db, &actor, "admin.stop_all", "", &format!("{} containers", containers.len()), &ip, &auth::user_agent(&headers)).await;
     Json(serde_json::json!({"ok": true}))
 }
 
@@ -563,14 +582,14 @@ pub async fn admin_change_password(
         }
     };
 
-    if !password::verify(&body.current, &user.password_hash) {
+    if !password::verify_async(body.current.clone(), user.password_hash.clone()).await {
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({"error": "Current password is incorrect"})),
         );
     }
 
-    match password::hash(&body.new_password) {
+    match password::hash_async(body.new_password.clone()).await {
         Ok(hash) => match db::update_user_password(&state.db, user.id, &hash).await {
             Ok(_) => {
                 let _ = db::revoke_all_user_sessions(&state.db, user.id).await;
@@ -667,14 +686,15 @@ pub async fn api_create_user(
             );
         }
     }
-    if matches!(role.as_str(), "root" | "admin") && caller_role != "root" {
+    let target_is_privileged = db::role_is_privileged(&state.db, &role).await;
+    if target_is_privileged && caller_role != "root" {
         return (
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({"error": "Only root can create admin/root accounts"})),
+            Json(serde_json::json!({"error": "Only root can create privileged/admin accounts"})),
         );
     }
 
-    let hash = match password::hash(&body.password) {
+    let hash = match password::hash_async(body.password.clone()).await {
         Ok(h) => h,
         Err(e) => {
             error!("api_create_user: hash error: {}", e);
@@ -696,6 +716,20 @@ pub async fn api_create_user(
                 &auth::user_agent(&headers),
             )
             .await;
+            crate::notifications::dispatch_event(
+                state.db.clone(),
+                "notifications_on_user_create",
+                "user.create",
+                format!("New user created: {}", username),
+                format!("User '{}' ({}) was created with role '{}' by '{}'.", username, uid, role, caller),
+                serde_json::json!({
+                    "user_id": id,
+                    "username": username,
+                    "uid": uid,
+                    "role": role,
+                    "actor": caller,
+                }),
+            );
             (
                 StatusCode::OK,
                 Json(serde_json::json!({"ok": true, "id": id})),
@@ -741,10 +775,10 @@ pub async fn api_delete_user(
                 Json(serde_json::json!({"error": "Cannot delete the root account"})),
             );
         }
-        Ok(Some(u)) if u.role == "admin" && caller_role != "root" => {
+        Ok(Some(u)) if caller_role != "root" && db::role_is_privileged(&state.db, &u.role).await => {
             return (
                 StatusCode::FORBIDDEN,
-                Json(serde_json::json!({"error": "Only root can delete admin accounts"})),
+                Json(serde_json::json!({"error": "Only root can delete privileged/admin accounts"})),
             );
         }
         Ok(None) => {
@@ -787,18 +821,57 @@ pub async fn api_set_user_password(
 ) -> impl IntoResponse {
     let ip = auth::client_ip(&headers, addr);
     let caller = auth::session_username(&jar).unwrap_or_default();
-    let caller_user_id = db::find_user_by_username(&state.db, &caller)
+    let caller_user = db::find_user_by_username(&state.db, &caller)
         .await
         .ok()
-        .flatten()
-        .map(|u| u.id);
+        .flatten();
+    let caller_user_id = caller_user.as_ref().map(|u| u.id);
+    let caller_role = caller_user
+        .as_ref()
+        .map(|u| u.role.as_str())
+        .unwrap_or("");
+
+    let target = match db::find_user_by_id(&state.db, id).await {
+        Ok(Some(u)) => u,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "User not found"})),
+            );
+        }
+        Err(e) => {
+            error!("api_set_user_password target lookup: {}", e);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "Database error"})),
+            );
+        }
+    };
+
+    // CRITICAL: Never allow non-root callers to reset root or other privileged/admin passwords.
+    if target.role == "root" && caller_role != "root" {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "Only root can change the root password"})),
+        );
+    }
+    if caller_role != "root"
+        && caller_user_id != Some(target.id)
+        && db::role_is_privileged(&state.db, &target.role).await
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "Only root can reset passwords of admin accounts"})),
+        );
+    }
+
     if body.new_password.trim().is_empty() {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": "Password cannot be empty"})),
         );
     }
-    let hash = match password::hash(&body.new_password) {
+    let hash = match password::hash_async(body.new_password.clone()).await {
         Ok(h) => h,
         Err(e) => {
             error!("api_set_user_password: {}", e);
@@ -898,16 +971,16 @@ pub async fn api_set_user_role(
             Json(serde_json::json!({"error": "Cannot change root role"})),
         );
     }
-    if target.role == "admin" && caller_role != "root" {
+    if caller_role != "root" && db::role_is_privileged(&state.db, &target.role).await {
         return (
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({"error": "Only root can modify admin accounts"})),
+            Json(serde_json::json!({"error": "Only root can modify privileged/admin accounts"})),
         );
     }
-    if matches!(next_role.as_str(), "admin" | "root") && caller_role != "root" {
+    if caller_role != "root" && db::role_is_privileged(&state.db, &next_role).await {
         return (
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({"error": "Only root can assign admin/root roles"})),
+            Json(serde_json::json!({"error": "Only root can assign privileged/admin roles"})),
         );
     }
     if target.role == next_role {
@@ -1260,6 +1333,41 @@ pub async fn api_set_role_permissions(
         }
     }
 
+    // Privilege ceiling: non-root callers cannot grant permissions exceeding their own role,
+    // nor edit a role that already holds permissions above the caller's role.
+    if caller_role != "root" {
+        for def in db::permission_catalog() {
+            let caller_mode = db::role_permission_mode(&state.db, &caller_role, def.key)
+                .await
+                .unwrap_or_else(|_| "none".to_string());
+            let caller_rank = db::policy_mode_rank(&caller_mode);
+
+            let current_target_mode = db::role_permission_mode(&state.db, &role_name, def.key)
+                .await
+                .unwrap_or_else(|_| "none".to_string());
+            if db::policy_mode_rank(&current_target_mode) > caller_rank {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "error": "Cannot modify a role that holds permissions above your own role"
+                    })),
+                )
+                    .into_response();
+            }
+
+            let requested_mode = policy.get(def.key).map(|s| s.as_str()).unwrap_or("none");
+            if db::policy_mode_rank(requested_mode) > caller_rank {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "error": format!("Cannot grant '{}' ({}) exceeding your own role", def.key, requested_mode)
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
     let color_update = if body.color.trim().is_empty() {
         None
     } else {
@@ -1481,12 +1589,14 @@ pub async fn admin_edit_page(
 
 pub async fn api_admin_edit_container(
     State(state): State<AppState>,
+    jar: PrivateCookieJar,
     addr: ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(db_id): Path<i64>,
     Json(form): Json<EditContainerForm>,
 ) -> impl IntoResponse {
     let ip = auth::client_ip(&headers, addr);
+    let actor = auth::session_username(&jar).unwrap_or_else(|| "admin".to_string());
     let (docker_id, current_db_name) = match db::get_server_info_by_db_id(&state.db, db_id).await.ok().flatten() {
         Some(row) => row,
         None => return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Server not found"}))),
@@ -1661,7 +1771,7 @@ pub async fn api_admin_edit_container(
     } else {
         format!("#{} updated", db_id)
     };
-    let _ = db::audit_log(&state.db, "admin", "server.edit", &effective_name, &action_detail, &ip, &auth::user_agent(&headers)).await;
+    let _ = db::audit_log(&state.db, &actor, "server.edit", &effective_name, &action_detail, &ip, &auth::user_agent(&headers)).await;
 
     if let Some(new_short) = recreated_short {
         return (StatusCode::OK, Json(serde_json::json!({"ok": true, "new_id": db_id, "new_short": new_short})));
@@ -1764,17 +1874,19 @@ pub async fn api_list_images(
 
 pub async fn api_delete_image(
     State(state): State<AppState>,
+    jar: PrivateCookieJar,
     addr: ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(image_ref): Path<String>,
 ) -> impl IntoResponse {
     let ip = auth::client_ip(&headers, addr);
+    let actor = auth::session_username(&jar).unwrap_or_else(|| "admin".to_string());
     let decoded = urlencoding::decode(&image_ref).unwrap_or(std::borrow::Cow::Borrowed(&image_ref)).into_owned();
     match docker::delete_docker_image(&state.docker, &decoded).await {
         Ok(_) => {
             state.cache.remove("images_ts");
             let _ = db::delete_image_env(&state.db, &decoded).await;
-            let _ = db::audit_log(&state.db, "admin", "image.delete", &decoded, "", &ip, &auth::user_agent(&headers)).await;
+            let _ = db::audit_log(&state.db, &actor, "image.delete", &decoded, "", &ip, &auth::user_agent(&headers)).await;
             (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
         }
         Err(e) => {
@@ -1791,11 +1903,13 @@ pub struct PullImageForm {
 
 pub async fn api_pull_image(
     State(state): State<AppState>,
+    jar: PrivateCookieJar,
     addr: ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(body): Json<PullImageForm>,
 ) -> impl IntoResponse {
     let ip = auth::client_ip(&headers, addr);
+    let actor = auth::session_username(&jar).unwrap_or_else(|| "admin".to_string());
     let image = body.image.trim().to_string();
     if image.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "image reference is required" }))).into_response();
@@ -1803,7 +1917,7 @@ pub async fn api_pull_image(
     match docker::ensure_image(&state.docker, &image).await {
         Ok(_) => {
             state.cache.remove("images_ts");
-            let _ = db::audit_log(&state.db, "admin", "image.pull", &image, "", &ip, &auth::user_agent(&headers)).await;
+            let _ = db::audit_log(&state.db, &actor, "image.pull", &image, "", &ip, &auth::user_agent(&headers)).await;
             (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
         }
         Err(e) => {
@@ -2032,12 +2146,18 @@ pub async fn api_audit_list(
     let action = q.action.as_deref().unwrap_or("");
     let actor = q.actor.as_deref().unwrap_or("");
     let search = q.search.as_deref().unwrap_or("");
-    let total = db::audit_count(&state.db, action, actor, search).await.unwrap_or(0);
-    let entries = db::audit_list(&state.db, limit, offset, action, actor, search).await.unwrap_or_default();
-    let show_ip = auth::session_has_permission(&state, &jar, "audit.view_ip").await;
+    let show_ip = auth::session_has_read_permission(&state, &jar, "audit.view_ip").await;
+    let viewer_level = auth::viewer_role_level(&state, &jar).await;
+    let allow_ip_search = show_ip && viewer_level >= 2;
+    let total = db::audit_count(&state.db, action, actor, search, allow_ip_search).await.unwrap_or(0);
+    let entries = db::audit_list(&state.db, limit, offset, action, actor, search, allow_ip_search).await.unwrap_or_default();
+    let admin_roles = db::get_admin_role_names(&state.db).await;
     let entries_json: Vec<serde_json::Value> = entries.into_iter().map(|e| {
+        let actor_level = auth::actor_role_level(&e.actor_role, &admin_roles);
         let mut v = serde_json::to_value(&e).unwrap_or_default();
-        if !show_ip { v["ip"] = serde_json::Value::Null; }
+        if !show_ip || actor_level > viewer_level {
+            v["ip"] = serde_json::Value::Null;
+        }
         v
     }).collect();
     Json(serde_json::json!({
@@ -2095,7 +2215,9 @@ pub async fn api_update_check(
                     "latest_commit": short_sha,
                     "commit_message": message.lines().next().unwrap_or(""),
                     "commit_date": date,
-                    "download_url": format!("https://github.com/{}/archive/refs/heads/unstable.zip", GITHUB_REPO),
+                    "download_url": "",
+                    "source_url": format!("https://github.com/{}/archive/refs/heads/unstable.zip", GITHUB_REPO),
+                    "can_auto_apply": false,
                 }))
             }
             Ok(resp) => {
@@ -2118,13 +2240,44 @@ pub async fn api_update_check(
                 let has_update = version_gt(latest, current);
                 let published = body["published_at"].as_str().unwrap_or("");
                 let changelog = body["body"].as_str().unwrap_or("");
-                // Find the linux x86_64 asset download URL
-                let download_url = body["assets"]
-                    .as_array()
-                    .and_then(|assets| {
-                        assets.iter().find_map(|a| {
+                // Prefer linux x86_64 .tar.gz bundle, falling back to a direct yunexal-panel binary asset.
+                let assets = body["assets"].as_array();
+                let download_url = assets
+                    .and_then(|arr| {
+                        arr.iter()
+                            .find_map(|a| {
+                                let name = a["name"].as_str().unwrap_or("");
+                                if name.contains("linux")
+                                    && (name.contains("x86_64") || name.contains("amd64"))
+                                    && name.ends_with(".tar.gz")
+                                {
+                                    a["browser_download_url"].as_str().map(|s| s.to_string())
+                                } else {
+                                    None
+                                }
+                            })
+                            .or_else(|| {
+                                arr.iter().find_map(|a| {
+                                    let name = a["name"].as_str().unwrap_or("");
+                                    if name == "yunexal-panel"
+                                        || (name.starts_with("yunexal-panel") && name.ends_with(".tar.gz"))
+                                    {
+                                        a["browser_download_url"].as_str().map(|s| s.to_string())
+                                    } else {
+                                        None
+                                    }
+                                })
+                            })
+                    })
+                    .unwrap_or_default();
+
+                let checksum_url = assets
+                    .and_then(|arr| {
+                        arr.iter().find_map(|a| {
                             let name = a["name"].as_str().unwrap_or("");
-                            if name.contains("linux") && name.contains("x86_64") && name.ends_with(".tar.gz") {
+                            if name.eq_ignore_ascii_case("SHA256SUMS.txt")
+                                || name.eq_ignore_ascii_case("SHA256SUMS")
+                            {
                                 a["browser_download_url"].as_str().map(|s| s.to_string())
                             } else {
                                 None
@@ -2142,6 +2295,7 @@ pub async fn api_update_check(
                     "published_at": published,
                     "changelog": changelog,
                     "download_url": download_url,
+                    "checksum_url": checksum_url,
                     "release_url": body["html_url"].as_str().unwrap_or(""),
                 }))
             }
@@ -2154,21 +2308,98 @@ pub async fn api_update_check(
     }
 }
 
-/// Simple semver comparison: returns true if `a` > `b` (major.minor.patch).
-fn version_gt(a: &str, b: &str) -> bool {
-    let parse = |s: &str| -> (u32, u32, u32) {
-        let mut parts = s.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
-        (
-            parts.next().unwrap_or(0),
-            parts.next().unwrap_or(0),
-            parts.next().unwrap_or(0),
-        )
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ParsedVersion {
+    major: u32,
+    minor: u32,
+    patch: u32,
+    /// Optional hotfix suffix immediately attached to patch (e.g. `1.0.1b` -> `"b"`).
+    hotfix: String,
+    /// `true` for normal release, `false` for prerelease (`-alpha`, `-beta.1`).
+    is_release: bool,
+    /// SemVer prerelease tokens: `(is_non_numeric, num_val, str_val)`.
+    pre: Vec<(bool, u64, String)>,
+}
+
+fn parse_version(raw: &str) -> ParsedVersion {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+    let (core, pre_opt) = match without_build.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (without_build, None),
     };
-    parse(a) > parse(b)
+
+    let mut parts = core.split('.');
+    let major = parts.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
+    let patch_raw = parts.next().unwrap_or("0");
+    let digit_end = patch_raw
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(patch_raw.len());
+    let patch = patch_raw[..digit_end].parse::<u32>().unwrap_or(0);
+    let hotfix = patch_raw[digit_end..].to_ascii_lowercase();
+
+    let (is_release, pre) = match pre_opt {
+        None => (true, Vec::new()),
+        Some(p) => {
+            let tokens = p
+                .split('.')
+                .map(|t| match t.parse::<u64>() {
+                    Ok(n) => (false, n, String::new()),
+                    Err(_) => (true, 0, t.to_ascii_lowercase()),
+                })
+                .collect();
+            (false, tokens)
+        }
+    };
+
+    ParsedVersion {
+        major,
+        minor,
+        patch,
+        hotfix,
+        is_release,
+        pre,
+    }
+}
+
+/// SemVer-aware comparison (supports prereleases like `0.6.0-beta.1` and letter hotfixes like `1.0.1b`).
+fn version_gt(a: &str, b: &str) -> bool {
+    parse_version(a) > parse_version(b)
+}
+
+fn parse_sha256sums_for_file(content: &str, filename: &str) -> Option<String> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let hash = parts.next()?;
+        let rest = parts.next()?;
+        let entry_name = rest.trim_start_matches('*');
+        let entry_base = entry_name.rsplit('/').next().unwrap_or(entry_name);
+        if (entry_name == filename || entry_base == filename)
+            && hash.len() == 64
+            && hash.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+async fn is_elf_binary(path: &std::path::Path) -> bool {
+    use tokio::io::AsyncReadExt;
+    let Ok(mut f) = tokio::fs::File::open(path).await else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).await.is_ok() && magic == *b"\x7fELF"
 }
 
 /// POST /api/admin/updates/apply
-/// Downloads the latest release binary and replaces the current one, then signals a restart.
+/// Downloads the latest release binary (verifying SHA-256 when available) and replaces the current one, then signals a restart.
 pub async fn api_update_apply(
     State(state): State<AppState>,
     jar: PrivateCookieJar,
@@ -2176,14 +2407,63 @@ pub async fn api_update_apply(
     headers: HeaderMap,
     Json(body): Json<UpdateApplyForm>,
 ) -> impl IntoResponse {
+    if !auth::is_root_session(&state, &jar).await {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"ok": false, "error": "Root access required"})),
+        )
+            .into_response();
+    }
+
     let ip = auth::client_ip(&headers, addr);
-    let actor = auth::session_username(&jar).unwrap_or_default();
+    let actor = auth::session_username(&jar).unwrap_or_else(|| "root".to_string());
     let download_url = body.download_url.trim();
 
-    // Validate URL belongs to our GitHub repo
-    let allowed_prefix = format!("https://github.com/{}/", GITHUB_REPO);
-    if !download_url.starts_with(&allowed_prefix) {
-        return Json(serde_json::json!({"ok": false, "error": "Invalid download URL"}));
+    // Only allow official release download assets from our GitHub repository.
+    let allowed_prefix = format!("https://github.com/{}/releases/download/", GITHUB_REPO);
+    if !download_url.starts_with(&allowed_prefix)
+        || download_url.contains("..")
+        || download_url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "error": "Invalid release download URL"})),
+        )
+            .into_response();
+    }
+
+    let explicit_checksum_url = body
+        .checksum_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(cu) = explicit_checksum_url {
+        if !cu.starts_with(&allowed_prefix)
+            || cu.contains("..")
+            || cu.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"ok": false, "error": "Invalid checksum URL"})),
+            )
+                .into_response();
+        }
+    }
+
+    let asset_filename = download_url
+        .split('?')
+        .next()
+        .unwrap_or(download_url)
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_string();
+    if asset_filename.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "error": "Invalid asset filename in URL"})),
+        )
+            .into_response();
     }
 
     let _ = db::audit_log(&state.db, &actor, "panel.update", "", &format!("url={download_url}"), &ip, &auth::user_agent(&headers)).await;
@@ -2194,144 +2474,244 @@ pub async fn api_update_apply(
         .build()
     {
         Ok(c) => c,
-        Err(e) => return Json(serde_json::json!({"ok": false, "error": e.to_string()})),
+        Err(e) => return Json(serde_json::json!({"ok": false, "error": e.to_string()})).into_response(),
     };
 
-    // Download to a temp file
+    // Download to a temp file while streaming SHA-256 digest
     let mut resp = match client.get(download_url).send().await {
         Ok(r) if r.status().is_success() => r,
-        Ok(r) => return Json(serde_json::json!({"ok": false, "error": format!("Download failed: HTTP {}", r.status())})),
-        Err(e) => return Json(serde_json::json!({"ok": false, "error": e.to_string()})),
+        Ok(r) => return Json(serde_json::json!({"ok": false, "error": format!("Download failed: HTTP {}", r.status())})).into_response(),
+        Err(e) => return Json(serde_json::json!({"ok": false, "error": e.to_string()})).into_response(),
     };
 
     let current_exe = match std::env::current_exe() {
         Ok(p) => p,
-        Err(e) => return Json(serde_json::json!({"ok": false, "error": format!("Cannot determine binary path: {e}")})),
+        Err(e) => return Json(serde_json::json!({"ok": false, "error": format!("Cannot determine binary path: {e}")})).into_response(),
     };
 
     let parent_dir = current_exe.parent().unwrap_or(std::path::Path::new("."));
-    let tmp_archive = parent_dir.join(".yunexal-update.tar.gz");
+    let is_tar_gz = asset_filename.ends_with(".tar.gz") || asset_filename.ends_with(".tgz");
+    let tmp_download = parent_dir.join(if is_tar_gz {
+        ".yunexal-update.tar.gz"
+    } else {
+        ".yunexal-update.bin"
+    });
     let tmp_extract = parent_dir.join(".yunexal-update-extract");
 
     // Stream to disk with a strict size cap to avoid memory spikes / abuse.
     const MAX_UPDATE_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
     if let Some(len) = resp.content_length() {
         if len == 0 {
-            return Json(serde_json::json!({"ok": false, "error": "Downloaded archive is empty"}));
+            return Json(serde_json::json!({"ok": false, "error": "Downloaded file is empty"})).into_response();
         }
         if len > MAX_UPDATE_ARCHIVE_BYTES {
             return Json(serde_json::json!({
                 "ok": false,
-                "error": format!("Archive is too large ({} bytes > {} bytes)", len, MAX_UPDATE_ARCHIVE_BYTES)
-            }));
+                "error": format!("Download is too large ({} bytes > {} bytes)", len, MAX_UPDATE_ARCHIVE_BYTES)
+            })).into_response();
         }
     }
 
-    let mut archive_file = match tokio::fs::File::create(&tmp_archive).await {
+    let mut archive_file = match tokio::fs::File::create(&tmp_download).await {
         Ok(f) => f,
-        Err(e) => return Json(serde_json::json!({"ok": false, "error": format!("Write failed: {e}")})),
+        Err(e) => return Json(serde_json::json!({"ok": false, "error": format!("Write failed: {e}")})).into_response(),
     };
 
+    use sha2::{Digest, Sha256};
     use tokio::io::AsyncWriteExt;
+    let mut hasher = Sha256::new();
     let mut downloaded: u64 = 0;
     loop {
         let next = match resp.chunk().await {
             Ok(v) => v,
             Err(e) => {
-                let _ = tokio::fs::remove_file(&tmp_archive).await;
-                return Json(serde_json::json!({"ok": false, "error": format!("Download read failed: {e}")}));
+                let _ = tokio::fs::remove_file(&tmp_download).await;
+                return Json(serde_json::json!({"ok": false, "error": format!("Download read failed: {e}")})).into_response();
             }
         };
         let Some(chunk) = next else { break; };
 
         downloaded = downloaded.saturating_add(chunk.len() as u64);
         if downloaded > MAX_UPDATE_ARCHIVE_BYTES {
-            let _ = tokio::fs::remove_file(&tmp_archive).await;
+            let _ = tokio::fs::remove_file(&tmp_download).await;
             return Json(serde_json::json!({
                 "ok": false,
-                "error": format!("Archive exceeds maximum allowed size ({} bytes)", MAX_UPDATE_ARCHIVE_BYTES)
-            }));
+                "error": format!("Download exceeds maximum allowed size ({} bytes)", MAX_UPDATE_ARCHIVE_BYTES)
+            })).into_response();
         }
 
+        hasher.update(&chunk);
         if let Err(e) = archive_file.write_all(&chunk).await {
-            let _ = tokio::fs::remove_file(&tmp_archive).await;
-            return Json(serde_json::json!({"ok": false, "error": format!("Write failed: {e}")}));
+            let _ = tokio::fs::remove_file(&tmp_download).await;
+            return Json(serde_json::json!({"ok": false, "error": format!("Write failed: {e}")})).into_response();
         }
     }
 
     if downloaded == 0 {
-        let _ = tokio::fs::remove_file(&tmp_archive).await;
-        return Json(serde_json::json!({"ok": false, "error": "Downloaded archive is empty"}));
+        let _ = tokio::fs::remove_file(&tmp_download).await;
+        return Json(serde_json::json!({"ok": false, "error": "Downloaded file is empty"})).into_response();
     }
 
     if let Err(e) = archive_file.flush().await {
-        let _ = tokio::fs::remove_file(&tmp_archive).await;
-        return Json(serde_json::json!({"ok": false, "error": format!("Flush failed: {e}")}));
+        let _ = tokio::fs::remove_file(&tmp_download).await;
+        return Json(serde_json::json!({"ok": false, "error": format!("Flush failed: {e}")})).into_response();
     }
+    drop(archive_file);
 
-    // Extract tar.gz
-    let _ = tokio::fs::remove_dir_all(&tmp_extract).await;
-    if let Err(e) = tokio::fs::create_dir_all(&tmp_extract).await {
-        let _ = tokio::fs::remove_file(&tmp_archive).await;
-        return Json(serde_json::json!({"ok": false, "error": format!("mkdir failed: {e}")}));
-    }
+    let actual_sha256: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
 
-    let archive_path = tmp_archive.clone();
-    let extract_path = tmp_extract.clone();
-    let extract_result = tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let file = std::fs::File::open(&archive_path).map_err(|e| e.to_string())?;
-        let decoder = flate2::read::GzDecoder::new(file);
-        let mut archive = tar::Archive::new(decoder);
-        // Prevent path traversal and limit entry count
-        archive.set_overwrite(false);
-        let mut count = 0u32;
-        for entry in archive.entries().map_err(|e| e.to_string())? {
-            let mut entry = entry.map_err(|e| e.to_string())?;
-            count += 1;
-            if count > 500 {
-                return Err("Archive has too many entries".to_string());
+    // Verify SHA-256 against explicit checksum_url or sibling SHA256SUMS.txt in the same release.
+    let sibling_checksum_url = download_url
+        .rsplit_once('/')
+        .map(|(dir, _)| format!("{dir}/SHA256SUMS.txt"));
+    let checksum_target = explicit_checksum_url
+        .map(|s| (s.to_string(), true))
+        .or_else(|| sibling_checksum_url.map(|s| (s, false)));
+
+    if let Some((sum_url, mandatory)) = checksum_target {
+        match client.get(&sum_url).send().await {
+            Ok(r) if r.status().is_success() => {
+                let text = r.text().await.unwrap_or_default();
+                match parse_sha256sums_for_file(&text, &asset_filename) {
+                    Some(expected) => {
+                        if !crate::path_guard::constant_time_eq(actual_sha256.as_bytes(), expected.as_bytes()) {
+                            let _ = tokio::fs::remove_file(&tmp_download).await;
+                            return (
+                                StatusCode::BAD_GATEWAY,
+                                Json(serde_json::json!({
+                                    "ok": false,
+                                    "error": "Release SHA-256 checksum mismatch; update aborted"
+                                })),
+                            )
+                                .into_response();
+                        }
+                    }
+                    None if mandatory => {
+                        let _ = tokio::fs::remove_file(&tmp_download).await;
+                        return (
+                            StatusCode::BAD_GATEWAY,
+                            Json(serde_json::json!({
+                                "ok": false,
+                                "error": "Checksum file does not list the downloaded release asset"
+                            })),
+                        )
+                            .into_response();
+                    }
+                    None => {
+                        tracing::warn!("SHA256SUMS.txt present at {} but had no entry for {}", sum_url, asset_filename);
+                    }
+                }
             }
-            entry.unpack_in(&extract_path).map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    }).await;
-
-    let _ = tokio::fs::remove_file(&tmp_archive).await;
-
-    match extract_result {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            let _ = tokio::fs::remove_dir_all(&tmp_extract).await;
-            return Json(serde_json::json!({"ok": false, "error": format!("Extract failed: {e}")}));
-        }
-        Err(e) => {
-            let _ = tokio::fs::remove_dir_all(&tmp_extract).await;
-            return Json(serde_json::json!({"ok": false, "error": format!("Task failed: {e}")}));
+            Ok(r) if mandatory => {
+                let _ = tokio::fs::remove_file(&tmp_download).await;
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": format!("Failed to fetch checksum file: HTTP {}", r.status())
+                    })),
+                )
+                    .into_response();
+            }
+            Err(e) if mandatory => {
+                let _ = tokio::fs::remove_file(&tmp_download).await;
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": format!("Failed to fetch checksum file: {e}")
+                    })),
+                )
+                    .into_response();
+            }
+            _ => {
+                tracing::warn!("No SHA256SUMS.txt available for legacy release asset {}", asset_filename);
+            }
         }
     }
 
-    // Find the yunexal-panel binary inside extracted contents
-    let new_binary = find_binary_in_dir(&tmp_extract, "yunexal-panel").await;
-    let new_setup = find_binary_in_dir(&tmp_extract, "yunexal-setup").await;
-
-    if new_binary.is_none() {
+    let (new_bin_path, new_setup) = if is_tar_gz {
+        // Extract tar.gz safely (reject symlinks, hardlinks, absolute paths, and `..`).
         let _ = tokio::fs::remove_dir_all(&tmp_extract).await;
-        return Json(serde_json::json!({"ok": false, "error": "yunexal-panel binary not found in archive"}));
-    }
-
-    let new_bin_path = match new_binary {
-        Some(path) => path,
-        None => {
-            let _ = tokio::fs::remove_dir_all(&tmp_extract).await;
-            return Json(serde_json::json!({"ok": false, "error": "yunexal-panel binary not found in archive"}));
+        if let Err(e) = tokio::fs::create_dir_all(&tmp_extract).await {
+            let _ = tokio::fs::remove_file(&tmp_download).await;
+            return Json(serde_json::json!({"ok": false, "error": format!("mkdir failed: {e}")})).into_response();
         }
+
+        let archive_path = tmp_download.clone();
+        let extract_path = tmp_extract.clone();
+        let extract_result = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let file = std::fs::File::open(&archive_path).map_err(|e| e.to_string())?;
+            let decoder = flate2::read::GzDecoder::new(file);
+            let mut archive = tar::Archive::new(decoder);
+            archive.set_overwrite(false);
+            let mut count = 0u32;
+            for entry in archive.entries().map_err(|e| e.to_string())? {
+                let mut entry = entry.map_err(|e| e.to_string())?;
+                count += 1;
+                if count > 500 {
+                    return Err("Archive has too many entries".to_string());
+                }
+                let etype = entry.header().entry_type();
+                if etype.is_symlink()
+                    || etype.is_hard_link()
+                    || etype.is_block_special()
+                    || etype.is_character_special()
+                    || etype.is_fifo()
+                {
+                    return Err("Archive contains unsupported link or device entry".to_string());
+                }
+                let path = entry.path().map_err(|e| e.to_string())?;
+                if path.is_absolute()
+                    || path.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+                {
+                    return Err("Archive contains unsafe path".to_string());
+                }
+                entry.unpack_in(&extract_path).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        }).await;
+
+        let _ = tokio::fs::remove_file(&tmp_download).await;
+
+        match extract_result {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let _ = tokio::fs::remove_dir_all(&tmp_extract).await;
+                return Json(serde_json::json!({"ok": false, "error": format!("Extract failed: {e}")})).into_response();
+            }
+            Err(e) => {
+                let _ = tokio::fs::remove_dir_all(&tmp_extract).await;
+                return Json(serde_json::json!({"ok": false, "error": format!("Task failed: {e}")})).into_response();
+            }
+        }
+
+        let Some(panel_bin) = find_binary_in_dir(&tmp_extract, "yunexal-panel").await else {
+            let _ = tokio::fs::remove_dir_all(&tmp_extract).await;
+            return Json(serde_json::json!({"ok": false, "error": "yunexal-panel binary not found in archive"})).into_response();
+        };
+        let setup_bin = find_binary_in_dir(&tmp_extract, "yunexal-setup").await;
+        (panel_bin, setup_bin)
+    } else {
+        (tmp_download.clone(), None)
     };
+
+    if !is_elf_binary(&new_bin_path).await {
+        let _ = tokio::fs::remove_file(&tmp_download).await;
+        let _ = tokio::fs::remove_dir_all(&tmp_extract).await;
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "error": "Downloaded update is not a valid Linux ELF binary"})),
+        )
+            .into_response();
+    }
 
     // Backup current binary (hard-link copy; not the running inode so no ETXTBSY)
     let backup_path = parent_dir.join("yunexal-panel.bak");
     if let Err(e) = tokio::fs::copy(&current_exe, &backup_path).await {
+        let _ = tokio::fs::remove_file(&tmp_download).await;
         let _ = tokio::fs::remove_dir_all(&tmp_extract).await;
-        return Json(serde_json::json!({"ok": false, "error": format!("Backup failed: {e}")}));
+        return Json(serde_json::json!({"ok": false, "error": format!("Backup failed: {e}")})).into_response();
     }
 
     // Stage the new binary next to the running one, set permissions, then
@@ -2339,8 +2719,9 @@ pub async fn api_update_apply(
     // entry without opening the existing inode, so it works on a running binary.
     let staged = parent_dir.join(".yunexal-panel.new");
     if let Err(e) = tokio::fs::copy(&new_bin_path, &staged).await {
+        let _ = tokio::fs::remove_file(&tmp_download).await;
         let _ = tokio::fs::remove_dir_all(&tmp_extract).await;
-        return Json(serde_json::json!({"ok": false, "error": format!("Stage failed: {e}")}));
+        return Json(serde_json::json!({"ok": false, "error": format!("Stage failed: {e}")})).into_response();
     }
     #[cfg(unix)]
     {
@@ -2353,27 +2734,31 @@ pub async fn api_update_apply(
         // Restore from backup
         let _ = tokio::fs::copy(&backup_path, &current_exe).await;
         let _ = tokio::fs::remove_file(&staged).await;
+        let _ = tokio::fs::remove_file(&tmp_download).await;
         let _ = tokio::fs::remove_dir_all(&tmp_extract).await;
-        return Json(serde_json::json!({"ok": false, "error": format!("Replace failed: {e}")}));
+        return Json(serde_json::json!({"ok": false, "error": format!("Replace failed: {e}")})).into_response();
     }
 
-    // Also update setup binary if present
+    // Also update setup binary if present and valid ELF
     if let Some(setup_path) = new_setup {
-        let setup_dest = parent_dir.join("yunexal-setup");
-        let staged_setup = parent_dir.join(".yunexal-setup.new");
-        if tokio::fs::copy(&setup_path, &staged_setup).await.is_ok() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&staged_setup, std::fs::Permissions::from_mode(0o755));
+        if is_elf_binary(&setup_path).await {
+            let setup_dest = parent_dir.join("yunexal-setup");
+            let staged_setup = parent_dir.join(".yunexal-setup.new");
+            if tokio::fs::copy(&setup_path, &staged_setup).await.is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&staged_setup, std::fs::Permissions::from_mode(0o755));
+                }
+                let _ = tokio::fs::rename(&staged_setup, &setup_dest).await;
             }
-            let _ = tokio::fs::rename(&staged_setup, &setup_dest).await;
         }
     }
 
+    let _ = tokio::fs::remove_file(&tmp_download).await;
     let _ = tokio::fs::remove_dir_all(&tmp_extract).await;
 
-    let _ = db::audit_log(&state.db, &actor, "panel.updated", "", "binary replaced, restarting", &ip, &auth::user_agent(&headers)).await;
+    let _ = db::audit_log(&state.db, &actor, "panel.updated", "", &format!("sha256={actual_sha256} restarting"), &ip, &auth::user_agent(&headers)).await;
 
     // Schedule a graceful restart after responding
     tokio::spawn(async {
@@ -2382,12 +2767,14 @@ pub async fn api_update_apply(
         std::process::exit(0);
     });
 
-    Json(serde_json::json!({"ok": true, "message": "Update applied. Panel is restarting…"}))
+    Json(serde_json::json!({"ok": true, "message": "Update applied. Panel is restarting…"})).into_response()
 }
 
 #[derive(serde::Deserialize)]
 pub struct UpdateApplyForm {
     pub download_url: String,
+    #[serde(default)]
+    pub checksum_url: Option<String>,
 }
 
 /// Walk a directory recursively to find a binary by name.
@@ -2506,18 +2893,9 @@ pub async fn api_admin_set_setting(
 
     if body.key == "notifications_webhook_url" {
         let raw = body.value.trim();
-        if raw.len() > 1024 {
-            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Webhook URL is too long"}))).into_response();
-        }
         if !raw.is_empty() {
-            let parsed = match reqwest::Url::parse(raw) {
-                Ok(v) => v,
-                Err(_) => {
-                    return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Webhook URL must be a valid absolute URL"}))).into_response();
-                }
-            };
-            if parsed.scheme() != "http" && parsed.scheme() != "https" {
-                return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Webhook URL must use http or https"}))).into_response();
+            if let Err(reason) = crate::notifications::validate_webhook_url_syntax(raw) {
+                return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": reason}))).into_response();
             }
         }
     }
@@ -2548,7 +2926,21 @@ pub async fn api_admin_set_setting(
     match result {
         Ok(_) => {
             let ip = auth::client_ip(&headers, addr);
-            let _ = db::audit_log(&state.db, "admin", "panel.setting", &body.key, &body.value, &ip, &auth::user_agent(&headers)).await;
+            let actor = auth::session_username(&jar).unwrap_or_else(|| "root".to_string());
+            let audit_val = match body.key.as_str() {
+                "service_api_key" => {
+                    if body.value.is_empty() { "[cleared]".to_string() } else { "[redacted]".to_string() }
+                }
+                "notifications_webhook_url" => {
+                    if normalized_value.is_empty() {
+                        "[cleared]".to_string()
+                    } else {
+                        crate::notifications::redact_webhook_url_for_audit(&normalized_value)
+                    }
+                }
+                _ => normalized_value.clone(),
+            };
+            let _ = db::audit_log(&state.db, &actor, "panel.setting", &body.key, &audit_val, &ip, &auth::user_agent(&headers)).await;
             Json(serde_json::json!({"ok": true})).into_response()
         }
         Err(e) => {
@@ -2574,65 +2966,28 @@ pub async fn api_admin_notifications_test(
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Root access required"}))).into_response();
     }
 
-    if !db::get_panel_setting_bool(&state.db, "notifications_enabled").await {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Notifications are disabled"}))).into_response();
-    }
-
-    let webhook_url = db::get_panel_setting(&state.db, "notifications_webhook_url").await;
-    let webhook_url = webhook_url.trim().to_string();
-    if webhook_url.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Webhook URL is not configured"}))).into_response();
-    }
-
-    let parsed = match reqwest::Url::parse(&webhook_url) {
-        Ok(v) => v,
-        Err(_) => {
-            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Webhook URL is invalid"}))).into_response();
-        }
-    };
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Webhook URL must use http or https"}))).into_response();
-    }
-
-    let message = body
-        .message
-        .unwrap_or_else(|| "Test notification from Yunexal Panel".to_string())
-        .trim()
-        .to_string();
-
-    let payload = serde_json::json!({
-        "event": "panel.notification.test",
-        "title": "Yunexal Panel Notification Test",
-        "message": if message.is_empty() { "Test notification from Yunexal Panel" } else { &message },
-        "source": "admin",
-        "timestamp": chrono::Utc::now().to_rfc3339(),
-    });
-
-    let client = match reqwest::Client::builder()
-        .user_agent("yunexal-panel")
-        .timeout(std::time::Duration::from_secs(8))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response();
-        }
-    };
-
-    match client.post(parsed).json(&payload).send().await {
-        Ok(resp) if resp.status().is_success() => {
+    match crate::notifications::send_test_webhook(&state.db, body.message.as_deref()).await {
+        Ok((status, webhook_url)) => {
             let ip = auth::client_ip(&headers, addr);
-            let detail = format!("status={} webhook={}", resp.status(), webhook_url);
-            let _ = db::audit_log(&state.db, "admin", "notification.test", "webhook", &detail, &ip, &auth::user_agent(&headers)).await;
-            Json(serde_json::json!({"ok": true, "status": resp.status().as_u16()})).into_response()
+            let actor = auth::session_username(&jar).unwrap_or_else(|| "root".to_string());
+            let redacted = crate::notifications::redact_webhook_url_for_audit(&webhook_url);
+            let detail = format!("status={} webhook={}", status, redacted);
+            let _ = db::audit_log(&state.db, &actor, "notification.test", "webhook", &detail, &ip, &auth::user_agent(&headers)).await;
+            Json(serde_json::json!({"ok": true, "status": status})).into_response()
         }
-        Ok(resp) => {
-            (StatusCode::BAD_GATEWAY, Json(serde_json::json!({
-                "error": format!("Webhook returned HTTP {}", resp.status())
-            }))).into_response()
-        }
-        Err(e) => {
-            (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": format!("Webhook request failed: {e}")}))).into_response()
+        Err(err) => {
+            let status_code = if err.contains("disabled")
+                || err.contains("not configured")
+                || err.contains("cannot target")
+                || err.contains("resolves to")
+                || err.contains("valid absolute URL")
+                || err.contains("must use http")
+            {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            (status_code, Json(serde_json::json!({"error": err}))).into_response()
         }
     }
 }
@@ -2800,7 +3155,8 @@ pub async fn api_admin_docker_daemon(
         .await;
 
     let ip = auth::client_ip(&headers, addr);
-    let _ = db::audit_log(&state.db, "admin", "storage.daemon_updated", "docker", &format!("overlay2.size={}G", quota_gb), &ip, &auth::user_agent(&headers)).await;
+    let actor = auth::session_username(&jar).unwrap_or_else(|| "root".to_string());
+    let _ = db::audit_log(&state.db, &actor, "storage.daemon_updated", "docker", &format!("overlay2.size={}G", quota_gb), &ip, &auth::user_agent(&headers)).await;
 
     match restart_out {
         Ok(out) if out.status.success() => {
@@ -4192,39 +4548,62 @@ pub async fn api_admin_db_integrity(
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Root access required"}))).into_response();
     }
 
-    // 1. Collect all live Docker container IDs (not only yunexal-managed labels).
-    let live_ids: std::collections::HashSet<String> = state
+    // 1. Collect all live Docker container IDs. Fail closed if Docker is unreachable
+    //    so a transient daemon outage can NEVER wipe the servers table.
+    let containers = match state
         .docker
         .list_containers(Some(ListContainersOptions {
             all: true,
             ..Default::default()
         }))
         .await
-        .unwrap_or_default()
+    {
+        Ok(list) => list,
+        Err(e) => {
+            error!("api_admin_db_integrity: Docker unreachable: {}", e);
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("Docker daemon unavailable — integrity check aborted to protect database records: {e}")
+                })),
+            )
+                .into_response();
+        }
+    };
+    let live_ids: std::collections::HashSet<String> = containers
         .into_iter()
         .filter_map(|c| c.id)
         .collect();
 
     // 2. Find servers in DB whose container_id is not in Docker.
-    let db_servers: Vec<(i64, String)> = sqlx::query_as(
+    let db_servers: Vec<(i64, String)> = match sqlx::query_as(
         "SELECT id, container_id FROM servers"
     )
     .fetch_all(&state.db)
     .await
-    .unwrap_or_default();
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            error!("api_admin_db_integrity: DB query failed: {}", e);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"ok": false, "error": format!("Database query failed: {e}")})),
+            )
+                .into_response();
+        }
+    };
 
     let mut removed_servers: u64 = 0;
-    for (server_id, cid) in &db_servers {
-        if !live_ids.contains(cid) {
-            let _ = sqlx::query("DELETE FROM servers WHERE id = ?")
-                .bind(server_id)
-                .execute(&state.db)
-                .await;
+    for (_server_id, cid) in &db_servers {
+        if !live_ids.contains(cid)
+            && db::delete_server_by_container_id(&state.db, cid).await.is_ok()
+        {
             removed_servers += 1;
         }
     }
 
-    // 3. Remove orphaned server_ports (server_id not in servers).
+    // 3. Remove orphaned records across all server-scoped tables.
     let orphan_ports = sqlx::query(
         "DELETE FROM server_ports WHERE server_id NOT IN (SELECT id FROM servers)"
     )
@@ -4233,11 +4612,54 @@ pub async fn api_admin_db_integrity(
     .map(|r| r.rows_affected())
     .unwrap_or(0);
 
+    let orphan_members = sqlx::query(
+        "DELETE FROM server_user_permissions WHERE server_id NOT IN (SELECT id FROM servers) OR user_id NOT IN (SELECT id FROM users)"
+    )
+    .execute(&state.db)
+    .await
+    .map(|r| r.rows_affected())
+    .unwrap_or(0);
+
+    let orphan_env = sqlx::query(
+        "DELETE FROM server_env_permissions WHERE server_id NOT IN (SELECT id FROM servers)"
+    )
+    .execute(&state.db)
+    .await
+    .map(|r| r.rows_affected())
+    .unwrap_or(0);
+
+    let orphan_schedules = sqlx::query(
+        "DELETE FROM schedules WHERE server_id NOT IN (SELECT id FROM servers)"
+    )
+    .execute(&state.db)
+    .await
+    .map(|r| r.rows_affected())
+    .unwrap_or(0);
+
+    let orphan_schedule_runs = sqlx::query(
+        "DELETE FROM schedule_runs WHERE schedule_id NOT IN (SELECT id FROM schedules)"
+    )
+    .execute(&state.db)
+    .await
+    .map(|r| r.rows_affected())
+    .unwrap_or(0);
+
+    let total_fixed = removed_servers
+        + orphan_ports
+        + orphan_members
+        + orphan_env
+        + orphan_schedules
+        + orphan_schedule_runs;
+
     let ip = auth::client_ip(&headers, addr);
+    let actor = auth::session_username(&jar).unwrap_or_else(|| "root".to_string());
     let _ = db::audit_log(
-        &state.db, "admin", "panel.db_integrity",
+        &state.db, &actor, "panel.db_integrity",
         "check",
-        &format!("removed_servers={} orphan_ports={}", removed_servers, orphan_ports),
+        &format!(
+            "removed_servers={} orphan_ports={} orphan_members={} orphan_env={} orphan_schedules={} orphan_schedule_runs={}",
+            removed_servers, orphan_ports, orphan_members, orphan_env, orphan_schedules, orphan_schedule_runs
+        ),
         &ip,
         &auth::user_agent(&headers),
     ).await;
@@ -4246,11 +4668,34 @@ pub async fn api_admin_db_integrity(
         "ok": true,
         "removed_servers": removed_servers,
         "removed_orphan_ports": orphan_ports,
-        "total_fixed": removed_servers + orphan_ports,
+        "removed_orphan_members": orphan_members,
+        "removed_orphan_env": orphan_env,
+        "removed_orphan_schedules": orphan_schedules,
+        "removed_orphan_schedule_runs": orphan_schedule_runs,
+        "total_fixed": total_fixed,
     })).into_response()
 }
 
 // ── Favicon upload ────────────────────────────────────────────────────────────
+
+fn detect_favicon_image_ext(data: &[u8]) -> Option<&'static str> {
+    if data.len() >= 8 && data[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        return Some("png");
+    }
+    if data.len() >= 3 && data[..3] == [0xFF, 0xD8, 0xFF] {
+        return Some("jpg");
+    }
+    if data.len() >= 6 && (&data[..6] == b"GIF87a" || &data[..6] == b"GIF89a") {
+        return Some("gif");
+    }
+    if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        return Some("webp");
+    }
+    if data.len() >= 4 && data[..4] == [0x00, 0x00, 0x01, 0x00] {
+        return Some("ico");
+    }
+    None
+}
 
 /// POST /api/admin/theme/favicon
 /// Accepts a multipart `file` field containing an image (jpeg/png/gif/webp/ico).
@@ -4270,32 +4715,25 @@ pub async fn api_admin_theme_favicon(
         let name = field.name().unwrap_or("").to_string();
         if name != "file" { continue; }
 
-        let content_type = field.content_type().unwrap_or("").to_string();
-        let ext = match content_type.as_str() {
-            "image/jpeg" | "image/jpg" => "jpg",
-            "image/png"  => "png",
-            "image/gif"  => "gif",
-            "image/webp" => "webp",
-            "image/x-icon" | "image/vnd.microsoft.icon" => "ico",
-            _ => {
-                // Try to infer from filename
-                let fname = field.file_name().unwrap_or("").to_lowercase();
-                if fname.ends_with(".png") { "png" }
-                else if fname.ends_with(".gif") { "gif" }
-                else if fname.ends_with(".webp") { "webp" }
-                else if fname.ends_with(".ico") { "ico" }
-                else { "jpg" }
-            }
-        };
-
         let data = match field.bytes().await {
             Ok(b) => b,
             Err(e) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": format!("Read failed: {e}")}))).into_response(),
         };
 
+        if data.is_empty() {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Uploaded file is empty"}))).into_response();
+        }
         if data.len() > 5 * 1024 * 1024 {
             return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "File too large (max 5 MB)"}))).into_response();
         }
+
+        let Some(ext) = detect_favicon_image_ext(&data) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "Unsupported or invalid image file (must be PNG, JPEG, GIF, WebP, or ICO)"})),
+            )
+                .into_response();
+        };
 
         // Save to {cwd}/custom/favicon.{ext}
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
@@ -4310,10 +4748,47 @@ pub async fn api_admin_theme_favicon(
 
         let _ = db::set_panel_setting(&state.db, "panel_favicon", ext).await;
         let ip = auth::client_ip(&headers, addr);
-        let _ = db::audit_log(&state.db, "admin", "panel.theme.favicon", "upload", ext, &ip, &auth::user_agent(&headers)).await;
+        let actor = auth::session_username(&jar).unwrap_or_else(|| "root".to_string());
+        let _ = db::audit_log(&state.db, &actor, "panel.theme.favicon", "upload", ext, &ip, &auth::user_agent(&headers)).await;
 
         return Json(serde_json::json!({"ok": true, "ext": ext})).into_response();
     }
     (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "No file field in request"}))).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_gt_handles_semver_prerelease_and_hotfix() {
+        assert!(version_gt("1.0.1", "1.0.0"));
+        assert!(version_gt("1.0.1b", "1.0.1"));
+        assert!(version_gt("1.0.2", "1.0.1b"));
+        assert!(version_gt("0.6.0", "0.6.0-beta.1"));
+        assert!(version_gt("0.6.0-beta.2", "0.6.0-beta.1"));
+        assert!(version_gt("0.6.0-beta.10", "0.6.0-beta.2"));
+        assert!(version_gt("0.6.0-beta.1", "0.5.0"));
+        assert!(!version_gt("0.6.0-beta.1", "0.6.0"));
+        assert!(!version_gt("v0.6.0-beta.1", "0.6.0-beta.1"));
+        assert!(!version_gt("0.5.0", "0.6.0-beta.1"));
+    }
+
+    #[test]
+    fn parse_sha256sums_matches_plain_and_binary_mode() {
+        let sum = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let body = format!(
+            "# comment\n{sum}  yunexal-panel-linux-x86_64.tar.gz\n{sum} *dist/yunexal-panel\n"
+        );
+        assert_eq!(
+            parse_sha256sums_for_file(&body, "yunexal-panel-linux-x86_64.tar.gz").as_deref(),
+            Some(sum)
+        );
+        assert_eq!(
+            parse_sha256sums_for_file(&body, "yunexal-panel").as_deref(),
+            Some(sum)
+        );
+        assert_eq!(parse_sha256sums_for_file(&body, "other.tar.gz"), None);
+    }
 }
 

@@ -277,9 +277,31 @@ pub async fn create_server(
         }
     }
 
-    // Apply image ENV overrides stored in the panel DB.
+    // Inspect image first so we know its full sha256 ID and default volumes.
+    let image_info = match docker::get_image_info(&state.docker, target_image).await {
+        Ok(i) => i,
+        Err(e) => err!(format!("Could not inspect image '{}': {}", target_image, e)),
+    };
+
+    // Apply image ENV overrides stored in the panel DB (admin saves by full sha256 ID; fall back to tag).
     // DB values take precedence over YAML-supplied env (admin-defined defaults win).
-    let db_env_str = db::get_image_env(&state.db, target_image, &state.db_key).await.unwrap_or_default();
+    let image_full_id = image_info.id.as_deref().unwrap_or("");
+    let db_env_str = {
+        let by_id = if !image_full_id.is_empty() {
+            db::get_image_env(&state.db, image_full_id, &state.db_key)
+                .await
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if !by_id.is_empty() {
+            by_id
+        } else {
+            db::get_image_env(&state.db, target_image, &state.db_key)
+                .await
+                .unwrap_or_default()
+        }
+    };
     if !db_env_str.is_empty() {
         let db_overrides: Vec<String> = db_env_str
             .lines()
@@ -302,12 +324,6 @@ pub async fn create_server(
             config.env = Some(merged);
         }
     }
-
-    // Inspect image to find default volumes
-    let image_info = match docker::get_image_info(&state.docker, target_image).await {
-        Ok(i) => i,
-        Err(e) => err!(format!("Could not inspect image '{}': {}", target_image, e)),
-    };
 
     let mut image_volumes: Vec<String> = Vec::new();
     if let Some(img_config) = image_info.config {
@@ -385,6 +401,37 @@ pub async fn create_server(
     };
 
     let storage_unsafe_override = db::get_panel_setting_bool(&state.db, "storage_unsafe_override").await;
+    let is_root = auth::is_root_session(&state, &jar).await;
+
+    // Security: validate any user-supplied YAML bind mounts BEFORE creating directories/containers.
+    let mut host_config = config.host_config.clone().unwrap_or_default();
+    let mut binds = host_config.binds.clone().unwrap_or_default();
+    if !binds.is_empty() {
+        if !is_root {
+            err!("Custom host bind mounts in YAML (`volumes:`) are restricted to root.".to_string());
+        }
+        for bind in &binds {
+            let src = bind.split(':').next().unwrap_or("").trim();
+            let p = std::path::Path::new(src);
+            if src.is_empty()
+                || src == "/"
+                || src.contains("..")
+                || src.starts_with("/proc")
+                || src.starts_with("/sys")
+                || src.starts_with("/dev")
+                || src.starts_with("/etc")
+                || src.starts_with("/boot")
+                || src.starts_with("/root")
+                || src.contains("docker.sock")
+                || !p.is_absolute()
+            {
+                err!(format!(
+                    "Forbidden host bind mount source '{}' in YAML volumes.",
+                    src
+                ));
+            }
+        }
+    }
 
     if !storage_unsafe_override {
         if let Err(e) = validate_container_storage_base(&volumes_base).await {
@@ -392,12 +439,34 @@ pub async fn create_server(
         }
     }
 
+    let storage_has_quota = docker::ext4_pquota_mount(&volumes_base).is_some();
+    if !storage_has_quota {
+        if service.disk_limit.is_some() && !storage_unsafe_override {
+            err!(format!(
+                "Storage path '{}' has no quota support. Configure ext4 with prjquota before creating containers with disk_limit.",
+                volumes_base.display()
+            ));
+        }
+        warn!(
+            "Volumes directory '{}' is not on ext4+prjquota — disk_limit will have no effect",
+            volumes_base.display()
+        );
+    }
+
+    // Validate owner_id if explicitly specified
+    let owner_id = if form.owner_id != 0 {
+        match db::find_user_by_id(&state.db, form.owner_id).await {
+            Ok(Some(u)) => u.id,
+            _ => err!("Selected owner user does not exist.".to_string()),
+        }
+    } else {
+        auth::session_user_id(&state, &jar).await.unwrap_or(0)
+    };
+
     let volume_host_path = volumes_base.join(&volume_key);
 
     if let Err(e) = tokio::fs::create_dir_all(&volume_host_path).await {
         let fix_cmd = if e.raw_os_error() == Some(13) {
-            // EACCES — either the volumes dir doesn't exist, its parent isn't traversable
-            // (e.g. /var/lib/docker is 710), or it's not owned by the panel user.
             let path = volumes_base.display();
             let parent = volumes_base.parent()
                 .map(|p| p.display().to_string())
@@ -416,24 +485,6 @@ pub async fn create_server(
             default_quota_gb: "15".to_string(),
         }).into_response();
     }
-
-    let storage_has_quota = docker::ext4_pquota_mount(&volumes_base).is_some();
-
-    if !storage_has_quota {
-        if service.disk_limit.is_some() && !storage_unsafe_override {
-            err!(format!(
-                "Storage path '{}' has no quota support. Configure ext4 with prjquota before creating containers with disk_limit.",
-                volumes_base.display()
-            ));
-        }
-        warn!(
-            "Volumes directory '{}' is not on ext4+prjquota — disk_limit will have no effect",
-            volume_host_path.display()
-        );
-    }
-
-    let mut host_config = config.host_config.clone().unwrap_or_default();
-    let mut binds = host_config.binds.clone().unwrap_or_default();
 
     let has_user_binds = !binds.is_empty();
     let mount_target = if !has_user_binds {
@@ -466,12 +517,11 @@ pub async fn create_server(
     }
 
     // ── Per-container network isolation ─────────────────────────────────────
-    // Each container gets its own bridge so it is invisible to every other
-    // container, and iptables rules added at start-time block RFC1918 / loopback
-    // destinations so it can only reach the public internet.
+    let mut created_network: Option<String> = None;
     match docker::create_isolated_network(&state.docker, &container_name).await {
         Ok((net_name, _bridge)) => {
             labels.insert("yunexal.network".to_string(), net_name.clone());
+            created_network = Some(net_name.clone());
             if let Some(ref mut hc) = config.host_config {
                 hc.network_mode = Some(net_name);
             }
@@ -489,7 +539,14 @@ pub async fn create_server(
 
     let docker_id = match docker::create_container(&state.docker, &container_name, config).await {
         Ok(id) => id,
-        Err(e) => err!(format!("Failed to create container: {}", e)),
+        Err(e) => {
+            // Rollback created volume directory & isolated network on creation failure.
+            let _ = tokio::fs::remove_dir_all(&volume_host_path).await;
+            if let Some(ref net) = created_network {
+                let _ = state.docker.remove_network(net).await;
+            }
+            err!(format!("Failed to create container: {}", e))
+        }
     };
 
     // Copy image files into the bind-mounted volume (must happen before container starts).
@@ -510,52 +567,38 @@ pub async fn create_server(
         }
     }
 
-    let short_id = if docker_id.len() >= 12 {
-        &docker_id[..12]
-    } else {
-        &docker_id
-    }
-    .to_string();
-
-    // Determine owner: use form-selected owner if admin picked one, else session user.
-    let owner_id = if form.owner_id != 0 {
-        form.owner_id
-    } else {
-        auth::session_user_id(&state, &jar).await.unwrap_or(0)
-    };
     let db_id = match db::register_server(&state.db, &docker_id, &form.name, owner_id).await {
         Ok(id) => id,
         Err(e) => {
             error!("Failed to register server ownership: {:#}", e);
-            0
+            docker::cleanup_isolation(&state.docker, &docker_id).await;
+            let _ = docker::remove_container(&state.docker, &docker_id).await;
+            let _ = tokio::fs::remove_dir_all(&volume_host_path).await;
+            err!(format!("Failed to register server in database: {}", e))
         }
     };
 
-    if db_id > 0 {
-        if form.max_schedule_runs > 0 {
-            let _ = db::update_server_max_schedule_runs(&state.db, db_id, form.max_schedule_runs).await;
-        }
-        // ── Disk quota (ext4 + prjquota) ─────────────────────────────────────
-        if let Some(ref limit_str) = service.disk_limit {
-            if let Some(limit_bytes) = docker::parse_disk_limit(limit_str) {
-                if docker::ext4_pquota_mount(&volume_host_path).is_some() {
-                    if let Err(e) = docker::apply_ext4_quota(&volume_host_path, db_id as u32, limit_bytes).await {
-                        warn!("Server #{}: failed to apply ext4 quota (disk_limit='{}'): {}", db_id, limit_str, e);
-                    }
-                } else {
-                    warn!(
-                        "Server #{}: disk_limit='{}' specified but the volumes directory is not on ext4+prjquota — quota will not be enforced",
-                        db_id, limit_str
-                    );
+    if form.max_schedule_runs > 0 {
+        let _ = db::update_server_max_schedule_runs(&state.db, db_id, form.max_schedule_runs).await;
+    }
+    // ── Disk quota (ext4 + prjquota) ─────────────────────────────────────
+    if let Some(ref limit_str) = service.disk_limit {
+        if let Some(limit_bytes) = docker::parse_disk_limit(limit_str) {
+            if docker::ext4_pquota_mount(&volume_host_path).is_some() {
+                if let Err(e) = docker::apply_ext4_quota(&volume_host_path, db_id as u32, limit_bytes).await {
+                    warn!("Server #{}: failed to apply ext4 quota (disk_limit='{}'): {}", db_id, limit_str, e);
                 }
+            } else {
+                warn!(
+                    "Server #{}: disk_limit='{}' specified but the volumes directory is not on ext4+prjquota — quota will not be enforced",
+                    db_id, limit_str
+                );
             }
         }
-        let actor = auth::session_username(&jar).unwrap_or_default();
-        let _ = db::audit_log(&state.db, &actor, "server.create", &form.name, &format!("#{}", db_id), &ip, &auth::user_agent(&headers)).await;
-        Redirect::to(&format!("/servers/{}/console", db_id)).into_response()
-    } else {
-        Redirect::to(&format!("/servers/{}/console", short_id)).into_response()
     }
+    let actor = auth::session_username(&jar).unwrap_or_default();
+    let _ = db::audit_log(&state.db, &actor, "server.create", &form.name, &format!("#{}", db_id), &ip, &auth::user_agent(&headers)).await;
+    Redirect::to(&format!("/servers/{}/console", db_id)).into_response()
 }
 
 #[derive(serde::Deserialize)]

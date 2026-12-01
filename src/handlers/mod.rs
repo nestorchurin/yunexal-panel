@@ -47,17 +47,18 @@ async fn serve_sw()       -> impl IntoResponse { serve_embedded("sw.js", "applic
 /// if one has been uploaded, otherwise falls back to the embedded fav.jpg.
 async fn serve_favicon(State(state): State<AppState>) -> impl IntoResponse {
     let ext = db::get_panel_setting(&state.db, "panel_favicon").await;
-    if !ext.is_empty() {
+    let safe_ext = match ext.trim() {
+        "png" => Some(("png", "image/png")),
+        "gif" => Some(("gif", "image/gif")),
+        "webp" => Some(("webp", "image/webp")),
+        "ico" => Some(("ico", "image/x-icon")),
+        "jpg" | "jpeg" => Some(("jpg", "image/jpeg")),
+        _ => None,
+    };
+    if let Some((ext_name, ct)) = safe_ext {
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let path = cwd.join("custom").join(format!("favicon.{ext}"));
+        let path = cwd.join("custom").join(format!("favicon.{ext_name}"));
         if let Ok(data) = tokio::fs::read(&path).await {
-            let ct = match ext.as_str() {
-                "png"  => "image/png",
-                "gif"  => "image/gif",
-                "webp" => "image/webp",
-                "ico"  => "image/x-icon",
-                _      => "image/jpeg",
-            };
             return ([(header::CONTENT_TYPE, ct)], data).into_response();
         }
     }
@@ -102,6 +103,8 @@ async fn security_headers(
     let nonce = base64::engine::general_purpose::STANDARD.encode(buf);
     req.extensions_mut().insert(CspNonce(nonce.clone()));
 
+    let is_static = req.uri().path().starts_with("/static/") || req.uri().path() == "/favicon.ico";
+
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
 
@@ -115,7 +118,7 @@ async fn security_headers(
          style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net; \
          font-src 'self' https://fonts.gstatic.com https://cdn.jsdelivr.net; \
          img-src 'self' data:; \
-         connect-src 'self' wss: https://cdn.jsdelivr.net; \
+         connect-src 'self' wss: ws: https://cdn.jsdelivr.net; \
          frame-ancestors 'none'; \
          base-uri 'self'; \
          form-action 'self'; \
@@ -133,10 +136,17 @@ async fn security_headers(
     h.insert("Cross-Origin-Embedder-Policy",   HeaderValue::from_static("credentialless"));
     h.insert("Cross-Origin-Resource-Policy",  HeaderValue::from_static("same-origin"));
     h.insert("X-Permitted-Cross-Domain-Policies", HeaderValue::from_static("none"));
-    h.insert(
-        "Cache-Control",
-        HeaderValue::from_static("no-store, no-cache, must-revalidate"),
-    );
+    if is_static {
+        h.insert(
+            "Cache-Control",
+            HeaderValue::from_static("public, max-age=3600"),
+        );
+    } else {
+        h.insert(
+            "Cache-Control",
+            HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+        );
+    }
 
     resp
 }
@@ -240,7 +250,8 @@ pub fn create_router(state: AppState) -> Router {
         .route("/servers/{id}/backups", get(backups_page))
         .route("/api/servers/{id}/backups", get(api_list_backups))
         .route("/api/servers/{id}/backups/create", post(api_create_backup))
-        .route("/api/servers/{id}/backups/restore", post(api_restore_backup))
+        .route("/api/servers/{id}/backups/restore", post(api_restore_backup)
+            .layer(axum::extract::DefaultBodyLimit::disable()))
         .route("/api/servers/{id}/backups/{filename}/download", get(api_download_backup))
         .route("/api/servers/{id}/backups/{filename}/delete", post(api_delete_backup))
         // Server actions

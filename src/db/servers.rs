@@ -108,7 +108,7 @@ pub async fn list_owned_container_ids(
     Ok(rows)
 }
 
-/// Returns container_ids the user can access either as owner or explicit member.
+/// Returns container_ids the user can access either as owner or explicit member with at least one read/write perm.
 pub async fn list_accessible_container_ids(
     pool: &Pool<Sqlite>,
     user_id: i64,
@@ -119,6 +119,7 @@ pub async fn list_accessible_container_ids(
          LEFT JOIN server_user_permissions sup \
             ON sup.server_id = s.id \
            AND sup.user_id = ? \
+           AND sup.mode IN ('read', 'write') \
          WHERE s.owner_id = ? OR sup.server_id IS NOT NULL",
     )
     .bind(user_id)
@@ -260,7 +261,7 @@ pub async fn server_user_has_any_access(
          FROM server_user_permissions \
          WHERE server_id = ? \
            AND user_id = ? \
-           AND permission IN ('console','files','networking','audit','settings') \
+           AND permission IN ('console','files','networking','audit','settings','power','members','schedules') \
            AND mode IN ('read','write')",
     )
     .bind(server_id)
@@ -342,24 +343,54 @@ pub async fn get_server_info_map(pool: &Pool<Sqlite>) -> Result<HashMap<String, 
     Ok(rows.into_iter().map(|(cid, id, name, owner)| (cid, (id, name, owner))).collect())
 }
 
-/// Deletes a server record by Docker container_id.
+/// Deletes a server record and all associated dependent rows by Docker container_id.
 pub async fn delete_server_by_container_id(
     pool: &Pool<Sqlite>,
     container_id: &str,
 ) -> Result<()> {
-    sqlx::query(
-        "DELETE FROM server_user_permissions WHERE server_id IN (SELECT id FROM servers WHERE container_id = ?)",
-    )
-    .bind(container_id)
-    .execute(pool)
-    .await
-    .context("delete server member permissions by container_id")?;
+    let mut tx = pool.begin().await.context("begin delete_server tx")?;
+
+    let server_ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM servers WHERE container_id = ?")
+        .bind(container_id)
+        .fetch_all(&mut *tx)
+        .await
+        .context("lookup server ids for delete")?;
+
+    for sid in server_ids {
+        sqlx::query("DELETE FROM server_user_permissions WHERE server_id = ?")
+            .bind(sid)
+            .execute(&mut *tx)
+            .await
+            .context("delete server_user_permissions")?;
+        sqlx::query("DELETE FROM server_ports WHERE server_id = ?")
+            .bind(sid)
+            .execute(&mut *tx)
+            .await
+            .context("delete server_ports")?;
+        sqlx::query("DELETE FROM server_env_permissions WHERE server_id = ?")
+            .bind(sid)
+            .execute(&mut *tx)
+            .await
+            .context("delete server_env_permissions")?;
+        sqlx::query("DELETE FROM schedule_runs WHERE schedule_id IN (SELECT id FROM schedules WHERE server_id = ?)")
+            .bind(sid)
+            .execute(&mut *tx)
+            .await
+            .context("delete schedule_runs")?;
+        sqlx::query("DELETE FROM schedules WHERE server_id = ?")
+            .bind(sid)
+            .execute(&mut *tx)
+            .await
+            .context("delete schedules")?;
+    }
 
     sqlx::query("DELETE FROM servers WHERE container_id = ?")
         .bind(container_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .context("delete_server_by_container_id")?;
+
+    tx.commit().await.context("commit delete_server tx")?;
     Ok(())
 }
 
@@ -491,21 +522,20 @@ pub async fn list_servers_basic_info(pool: &Pool<Sqlite>) -> Result<Vec<(i64, St
 pub struct SftpAuthInfo {
     pub container_id: String,
     pub password_hash: String,
-    pub has_access: bool,
+    pub can_read: bool,
+    pub can_write: bool,
 }
 
-/// Returns auth info for an SFTP login attempt: password hash + access flag.
-/// Access is granted if the user is the server owner or has files=write permission.
+/// Returns auth info for an SFTP login attempt: password hash + read/write flags.
+/// Full read+write is granted to server owners, `root`, users with `servers.global_access` write,
+/// or members with `files = 'write'`. Read-only access is granted to members with `files = 'read'`.
 pub async fn get_sftp_auth_info(
     pool: &Pool<Sqlite>,
     server_id: i64,
     username: &str,
 ) -> Result<Option<SftpAuthInfo>> {
-    let row = sqlx::query_as::<_, (String, String, i64)>(
-        r#"SELECT s.container_id, u.password_hash,
-              CASE WHEN s.owner_id = u.id THEN 1
-                   WHEN perm.mode = 'write' THEN 1
-                   ELSE 0 END
+    let row = sqlx::query_as::<_, (String, String, i64, i64, String, Option<String>)>(
+        r#"SELECT s.container_id, u.password_hash, s.owner_id, u.id, u.role, perm.mode
            FROM servers s
            JOIN users u ON u.username = ?2
            LEFT JOIN server_user_permissions perm
@@ -519,10 +549,31 @@ pub async fn get_sftp_auth_info(
     .await
     .context("get_sftp_auth_info")?;
 
-    Ok(row.map(|(container_id, password_hash, access)| SftpAuthInfo {
+    let Some((container_id, password_hash, owner_id, user_id, role, perm_mode)) = row else {
+        return Ok(None);
+    };
+
+    let has_global = role == "root"
+        || super::role_has_write_permission(pool, &role, "servers.global_access")
+            .await
+            .unwrap_or(false);
+    let is_owner = owner_id == user_id;
+
+    let (can_read, can_write) = if has_global || is_owner {
+        (true, true)
+    } else {
+        match perm_mode.as_deref() {
+            Some("write") => (true, true),
+            Some("read") => (true, false),
+            _ => (false, false),
+        }
+    };
+
+    Ok(Some(SftpAuthInfo {
         container_id,
         password_hash,
-        has_access: access == 1,
+        can_read,
+        can_write,
     }))
 }
 

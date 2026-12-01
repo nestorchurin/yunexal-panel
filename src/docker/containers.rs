@@ -1,11 +1,10 @@
 use bollard::query_parameters::{AttachContainerOptions, InspectContainerOptions, ListContainersOptions, StartContainerOptions, StopContainerOptions};
 use bollard::container::LogOutput;
 use bollard::Docker;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use futures_util::Stream;
 use std::pin::Pin;
 use tokio::io::AsyncWrite;
-use tokio::process::Command;
 use std::time::SystemTime;
 
 use super::ContainerInfo;
@@ -133,27 +132,20 @@ pub async fn ensure_management_labels(docker: &Docker, id: &str) -> Result<bool>
         return Ok(false);
     }
 
-    let mut args: Vec<String> = vec!["update".to_string()];
-    for (k, v) in &to_add {
-        args.push("--label-add".to_string());
-        args.push(format!("{}={}", k, v));
-    }
-    args.push(id.to_string());
+    // Docker does not support modifying labels on an existing container in-place
+    // (`docker update` only supports cgroup resource flags, not `--label-add`).
+    // Labels are automatically applied on the next container recreate (edit / env / port change).
+    tracing::warn!(
+        "Legacy container {} is missing management labels ({}); labels will be applied on next recreate.",
+        id,
+        to_add
+            .iter()
+            .map(|(k, v)| format!("{}={}", k, v))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
 
-    let output = Command::new("docker")
-        .args(&args)
-        .output()
-        .await
-        .context("Failed to run docker update for label migration")?;
-
-    if !output.status.success() {
-        bail!(
-            "docker update label migration failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    Ok(true)
+    Ok(false)
 }
 
 // ── Container listing ────────────────────────────────────────────────────────

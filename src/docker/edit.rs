@@ -123,13 +123,13 @@ fn parse_ports_to_bindings(
 
 /// Updates CPU / memory limits in-place via `docker update`. Zero = remove limit.
 pub async fn update_container_resources(id: &str, cpu: f64, memory_mb: i64) -> Result<()> {
-    let cpu_str = format!("{:.4}", cpu);
+    let cpu_str = format!("{:.4}", cpu.max(0.0));
     let mem_str = format!("{}m", memory_mb);
     let mem_swap_str = format!("{}m", memory_mb);
     let args: Vec<&str> = if memory_mb > 0 {
         vec!["update", "--cpus", &cpu_str, "--memory", &mem_str, "--memory-swap", &mem_swap_str, id]
     } else {
-        vec!["update", "--cpus", &cpu_str, id]
+        vec!["update", "--cpus", &cpu_str, "--memory", "0", "--memory-swap", "0", id]
     };
     let output = tokio::process::Command::new("docker")
         .args(&args)
@@ -137,6 +137,17 @@ pub async fn update_container_resources(id: &str, cpu: f64, memory_mb: i64) -> R
         .await
         .context("Failed to spawn docker update")?;
     if !output.status.success() {
+        // Retry without --memory-swap on kernels where swap accounting is disabled
+        if memory_mb <= 0 {
+            let fallback = tokio::process::Command::new("docker")
+                .args(["update", "--cpus", &cpu_str, "--memory", "0", id])
+                .output()
+                .await
+                .context("Failed to spawn docker update fallback")?;
+            if fallback.status.success() {
+                return Ok(());
+            }
+        }
         let stderr = String::from_utf8_lossy(&output.stderr);
         anyhow::bail!("docker update failed: {}", stderr);
     }
@@ -249,9 +260,20 @@ async fn recreate_with_updated_config_inner(
         }
     }
 
+    let old_cfg = inspect.config.as_ref();
     let new_config = bollard::models::ContainerCreateBody {
         image: Some(new_image.to_string()),
         env: if env_vec.is_empty() { None } else { Some(env_vec) },
+        cmd: old_cfg.and_then(|c| c.cmd.clone()),
+        entrypoint: old_cfg.and_then(|c| c.entrypoint.clone()),
+        working_dir: old_cfg.and_then(|c| c.working_dir.clone()),
+        user: old_cfg.and_then(|c| c.user.clone()),
+        hostname: old_cfg.and_then(|c| c.hostname.clone()),
+        domainname: old_cfg.and_then(|c| c.domainname.clone()),
+        exposed_ports: old_cfg.and_then(|c| c.exposed_ports.clone()),
+        healthcheck: old_cfg.and_then(|c| c.healthcheck.clone()),
+        stop_signal: old_cfg.and_then(|c| c.stop_signal.clone()),
+        stop_timeout: old_cfg.and_then(|c| c.stop_timeout),
         host_config: Some(host_config),
         labels: Some(labels),
         tty: Some(true),
@@ -262,11 +284,53 @@ async fn recreate_with_updated_config_inner(
         ..Default::default()
     };
 
-    super::ensure_image(docker, new_image).await?;
+    // Only pull if the image is not already available locally
+    if super::get_image_info(docker, new_image).await.is_err() {
+        super::ensure_image(docker, new_image).await?;
+    }
+
     let _ = super::stop_container(docker, old_id).await;
-    super::remove_container(docker, old_id).await?;
-    let new_id = super::create_container(docker, new_name, new_config).await?;
-    Ok(new_id)
+
+    // Safe swap: rename the old container before creating the new one so if creation fails
+    // we roll back and preserve the user's original container intact.
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let backup_name = format!("{}-old-{}", new_name, ts);
+    let renamed_old = docker
+        .rename_container(
+            old_id,
+            bollard::query_parameters::RenameContainerOptions {
+                name: backup_name.clone(),
+            },
+        )
+        .await
+        .is_ok();
+
+    if !renamed_old {
+        super::remove_container(docker, old_id).await?;
+        return super::create_container(docker, new_name, new_config).await;
+    }
+
+    match super::create_container(docker, new_name, new_config).await {
+        Ok(new_id) => {
+            let _ = super::remove_container(docker, old_id).await;
+            Ok(new_id)
+        }
+        Err(e) => {
+            // Rollback: restore original container name
+            let _ = docker
+                .rename_container(
+                    old_id,
+                    bollard::query_parameters::RenameContainerOptions {
+                        name: new_name.to_string(),
+                    },
+                )
+                .await;
+            Err(e)
+        }
+    }
 }
 
 pub async fn recreate_with_updated_config(

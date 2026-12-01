@@ -234,19 +234,6 @@ pub struct ServerAuditQuery {
     pub search: Option<String>,
 }
 
-/// 0 = regular, 1 = admin, 2 = root
-async fn viewer_role_level(state: &crate::state::AppState, jar: &axum_extra::extract::cookie::PrivateCookieJar) -> u8 {
-    if auth::is_root_session(state, jar).await { 2 }
-    else if auth::is_admin_session(state, jar).await { 1 }
-    else { 0 }
-}
-
-fn actor_role_level(role: &str, admin_roles: &std::collections::HashSet<String>) -> u8 {
-    if role == "root" { 2 }
-    else if admin_roles.contains(role) { 1 }
-    else { 0 }
-}
-
 pub async fn api_server_audit_list(
     State(state): State<AppState>,
     jar: PrivateCookieJar,
@@ -279,18 +266,21 @@ pub async fn api_server_audit_list(
     let actor = q.actor.as_deref().unwrap_or("");
     let search = q.search.as_deref().unwrap_or("");
 
-    let total = db::audit_count_for_server(&state.db, db_id, action, actor, search)
+    let show_ip = auth::session_has_read_permission(&state, &jar, "audit.view_ip").await;
+    let viewer_level = auth::viewer_role_level(&state, &jar).await;
+    // Only allow searching by IP column when viewer is root with audit.view_ip (prevents IP extraction oracle).
+    let allow_ip_search = show_ip && viewer_level >= 2;
+
+    let total = db::audit_count_for_server(&state.db, db_id, action, actor, search, allow_ip_search)
         .await
         .unwrap_or(0);
-    let entries = db::audit_list_for_server(&state.db, db_id, limit, offset, action, actor, search)
+    let entries = db::audit_list_for_server(&state.db, db_id, limit, offset, action, actor, search, allow_ip_search)
         .await
         .unwrap_or_default();
-    let show_ip = auth::session_has_permission(&state, &jar, "audit.view_ip").await;
-    let viewer_level = viewer_role_level(&state, &jar).await;
     let admin_roles = db::get_admin_role_names(&state.db).await;
     let entries_json: Vec<serde_json::Value> = entries.into_iter().map(|e| {
         let mut v = serde_json::to_value(&e).unwrap_or_default();
-        let actor_level = actor_role_level(&e.actor_role, &admin_roles);
+        let actor_level = auth::actor_role_level(&e.actor_role, &admin_roles);
         if !show_ip || actor_level > viewer_level {
             v["ip"] = serde_json::Value::Null;
         }
@@ -336,7 +326,11 @@ pub async fn api_server_audit_download(
     let actor = q.actor.as_deref().unwrap_or("");
     let search = q.search.as_deref().unwrap_or("");
 
-    let entries = match db::audit_list_all_for_server(&state.db, db_id, action, actor, search).await {
+    let show_ip = auth::session_has_read_permission(&state, &jar, "audit.view_ip").await;
+    let viewer_level = auth::viewer_role_level(&state, &jar).await;
+    let allow_ip_search = show_ip && viewer_level >= 2;
+
+    let entries = match db::audit_list_all_for_server(&state.db, db_id, action, actor, search, allow_ip_search).await {
         Ok(v) => v,
         Err(e) => {
             error!("api_server_audit_download error: {}", e);
@@ -348,8 +342,6 @@ pub async fn api_server_audit_download(
         }
     };
 
-    let show_ip = auth::session_has_permission(&state, &jar, "audit.view_ip").await;
-    let viewer_level = viewer_role_level(&state, &jar).await;
     let admin_roles = db::get_admin_role_names(&state.db).await;
 
     let mut body = String::new();
@@ -359,7 +351,7 @@ pub async fn api_server_audit_download(
         body.push_str("# No audit entries found\n");
     } else {
         for e in entries {
-            let actor_level = actor_role_level(&e.actor_role, &admin_roles);
+            let actor_level = auth::actor_role_level(&e.actor_role, &admin_roles);
             let ip_str = if show_ip && actor_level <= viewer_level { e.ip.as_str() } else { "[hidden]" };
             body.push_str(&format!(
                 "[{created_at}] actor=\"{actor}\" role=\"{role}\" ip=\"{ip}\" action=\"{action}\" target=\"{target}\" detail=\"{detail}\" ua=\"{ua}\"\n",
@@ -509,23 +501,28 @@ pub async fn api_server_members_list(
         .filter_map(|m| m.get("user_id").and_then(|v| v.as_i64()))
         .collect();
 
-    let users = db::list_users(&state.db)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|u| !existing_ids.contains(&u.id))
-        .map(|u| {
-            let nick = if u.nickname.trim().is_empty() { u.username.clone() } else { u.nickname.clone() };
-            let display_name = if u.uid.trim().is_empty() { nick.clone() } else { format!("{} {}", nick, u.uid) };
-            serde_json::json!({
-                "id": u.id,
-                "username": u.username,
-                "uid": u.uid,
-                "nickname": nick,
-                "display_name": display_name,
+    // Only expose the global user directory to panel admins who can actually add members.
+    let users = if can_write {
+        db::list_users(&state.db)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|u| !existing_ids.contains(&u.id))
+            .map(|u| {
+                let nick = if u.nickname.trim().is_empty() { u.username.clone() } else { u.nickname.clone() };
+                let display_name = if u.uid.trim().is_empty() { nick.clone() } else { format!("{} {}", nick, u.uid) };
+                serde_json::json!({
+                    "id": u.id,
+                    "username": u.username,
+                    "uid": u.uid,
+                    "nickname": nick,
+                    "display_name": display_name,
+                })
             })
-        })
-        .collect::<Vec<_>>();
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
 
     Json(serde_json::json!({
         "ok": true,
@@ -881,6 +878,14 @@ pub async fn api_update_env(
         Err(e) => return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({"error": e.to_string()}))).into_response(),
     };
 
+    // Preserve bandwidth limit file across container ID change
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let old_bw = cwd.join("bw").join(&docker_id);
+    let new_bw = cwd.join("bw").join(&new_id);
+    if old_bw.exists() {
+        let _ = tokio::fs::rename(&old_bw, &new_bw).await;
+    }
+
     if let Err(e) = db::update_server(&state.db, &docker_id, &new_id, &db_name, owner_id).await {
         error!("api_update_env update_server: {}", e);
     }
@@ -1120,6 +1125,14 @@ pub async fn delete_server(
         }
     }
 
+    // Also remove sibling backups directory and persisted bandwidth file
+    let backups_path = docker::backup_dir_for_volume(&volume_path);
+    if backups_path.exists() {
+        let _ = tokio::fs::remove_dir_all(&backups_path).await;
+    }
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let _ = tokio::fs::remove_file(cwd.join("bw").join(&docker_id)).await;
+
     // Clean up dedicated isolation network and iptables rules BEFORE removing
     // the container so that the `yunexal.network` label is still readable.
     docker::cleanup_isolation(&state.docker, &docker_id).await;
@@ -1162,7 +1175,7 @@ pub async fn api_factory_reset(
         None => return (axum::http::StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Not authenticated"}))).into_response(),
     };
     let ok = match db::find_user_by_username(&state.db, &username).await {
-        Ok(Some(user)) => crate::password::verify(&body.password, &user.password_hash),
+        Ok(Some(user)) => crate::password::verify_async(body.password.clone(), user.password_hash).await,
         _ => false,
     };
     if !ok {
@@ -1194,8 +1207,29 @@ pub async fn api_factory_reset(
         if let Err(e) = status { error!("factory_reset cleanup for {}: {}", volume_dir, e); }
     }
 
-    // Start container again
-    let _ = docker::start_container(&state.docker, &docker_id).await;
+    // Re-seed default image files into the wiped volume if container has a bind mount target
+    if let Ok(inspect) = docker::get_container_inspect(&state.docker, &docker_id).await {
+        let target_in_container = inspect
+            .host_config
+            .as_ref()
+            .and_then(|hc| hc.binds.as_ref())
+            .and_then(|binds| binds.first())
+            .and_then(|b| b.split(':').nth(1))
+            .map(|s| s.to_string());
+        if let Some(target_dir) = target_in_container {
+            if let Err(e) = docker::copy_image_files_to_volume(&docker_id, &target_dir, &volume_path).await {
+                error!("factory_reset copy_image_files_to_volume for {}: {}", docker_id, e);
+            }
+        }
+    }
+
+    // Start container again and reapply network/bandwidth policies
+    if let Err(e) = docker::start_container(&state.docker, &docker_id).await {
+        error!("factory_reset start for {}: {}", docker_id, e);
+    } else {
+        docker::reapply_bandwidth_limit(&state.docker, &docker_id).await;
+        docker::reapply_isolation_rules(&state.docker, &docker_id).await;
+    }
 
     let _ = db::audit_log(&state.db, &username, "server.factory_reset", &db_name, &format!("#{}", db_id), &ip, &auth::user_agent(&headers)).await;
     Json(serde_json::json!({"ok": true, "message": "Server reset to factory defaults"})).into_response()

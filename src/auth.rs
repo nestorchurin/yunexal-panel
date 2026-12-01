@@ -1,14 +1,18 @@
 use axum::{
     extract::{ConnectInfo, Request, State},
-    http::{HeaderMap, Method},
+    http::{HeaderMap, Method, StatusCode},
     middleware::Next,
     response::{IntoResponse, Redirect},
+    Json,
 };
 use axum_extra::extract::cookie::{Cookie, PrivateCookieJar};
 use base64::Engine;
 use rand::RngExt;
-use crate::{db, state::AppState};
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
+
+use crate::path_guard::constant_time_eq;
+use crate::{db, state::AppState};
 
 pub const SESSION_COOKIE: &str = "session";
 const SESSION_COOKIE_VERSION: &str = "v2";
@@ -90,6 +94,12 @@ fn parse_session_cookie_value(raw: &str) -> Option<ParsedSessionCookie> {
 }
 
 fn session_stamp_from_password_hash(password_hash: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(password_hash.as_bytes());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
+}
+
+fn legacy_session_stamp_from_password_hash(password_hash: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(password_hash.as_bytes())
 }
 
@@ -105,9 +115,56 @@ pub fn make_session_cookie_value(username: &str, password_hash: &str, session_id
     format!("{}.{}.{}.{}", SESSION_COOKIE_VERSION, username_enc, session_id, stamp)
 }
 
-fn login_redirect_with_cookie_clear(jar: PrivateCookieJar) -> axum::response::Response {
+/// Determines whether the session cookie should carry the `Secure` attribute.
+/// Honors `PANEL_SECURE_COOKIES` if set; otherwise enables `Secure` when behind an HTTPS proxy.
+pub fn should_set_secure_cookie(headers: &HeaderMap) -> bool {
+    if let Ok(val) = std::env::var("PANEL_SECURE_COOKIES") {
+        let v = val.trim().to_ascii_lowercase();
+        if matches!(v.as_str(), "1" | "true" | "yes" | "on") {
+            return true;
+        }
+        if matches!(v.as_str(), "0" | "false" | "no" | "off") {
+            return false;
+        }
+    }
+
+    if let Some(proto) = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) {
+        if proto.split(',').next().unwrap_or("").trim().eq_ignore_ascii_case("https") {
+            return true;
+        }
+    }
+
+    if let Some(fwd) = headers.get("forwarded").and_then(|v| v.to_str().ok()) {
+        if fwd.to_ascii_lowercase().contains("proto=https") {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn unauthenticated_response(jar: PrivateCookieJar, path: &str) -> axum::response::Response {
     let updated_jar = jar.remove(Cookie::from(SESSION_COOKIE));
+    if path.starts_with("/api/") {
+        return (
+            StatusCode::UNAUTHORIZED,
+            updated_jar,
+            Json(serde_json::json!({"ok": false, "error": "Authentication required"})),
+        )
+            .into_response();
+    }
     (updated_jar, Redirect::to("/login")).into_response()
+}
+
+fn forbidden_response(path: &str, redirect_to: &str) -> axum::response::Response {
+    if path.starts_with("/api/") {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"ok": false, "error": "Insufficient permissions"})),
+        )
+            .into_response();
+    }
+    Redirect::to(redirect_to).into_response()
 }
 
 async fn session_context(state: &AppState, jar: &PrivateCookieJar) -> Option<SessionContext> {
@@ -123,8 +180,12 @@ async fn session_context(state: &AppState, jar: &PrivateCookieJar) -> Option<Ses
         return None;
     }
 
+    let provided_stamp = parsed.stamp.as_deref()?;
     let expected_stamp = session_stamp_from_password_hash(&user.password_hash);
-    if parsed.stamp.as_deref() != Some(expected_stamp.as_str()) {
+    let legacy_stamp = legacy_session_stamp_from_password_hash(&user.password_hash);
+    if !constant_time_eq(provided_stamp.as_bytes(), expected_stamp.as_bytes())
+        && !constant_time_eq(provided_stamp.as_bytes(), legacy_stamp.as_bytes())
+    {
         return None;
     }
 
@@ -143,6 +204,14 @@ async fn session_user(state: &AppState, jar: &PrivateCookieJar) -> Option<db::Us
     session_context(state, jar).await.map(|ctx| ctx.user)
 }
 
+/// Checks if a specific (user_id, session_id) pair is still active (used by long-lived WebSockets).
+pub async fn is_session_still_active(state: &AppState, user_id: i64, session_id: &str) -> bool {
+    db::is_user_session_active(&state.db, user_id, session_id)
+        .await
+        .ok()
+        .unwrap_or(false)
+}
+
 /// Maps admin tab names to permission keys.
 pub fn permission_for_admin_tab(tab: &str) -> &'static str {
     match tab {
@@ -158,13 +227,15 @@ pub fn permission_for_admin_tab(tab: &str) -> &'static str {
 }
 
 fn required_admin_permission_for_path(path: &str, method: &Method) -> &'static str {
-    if path == "/admin" {
+    if path == "/admin" || path == "/admin/" {
         return "admin.access";
     }
     if let Some(tab) = path.strip_prefix("/admin/") {
-        // Keep /admin/servers/{id}/edit separate from regular tabs.
         if tab.starts_with("servers/") {
             return "servers.edit";
+        }
+        if tab.starts_with("roles/") {
+            return "roles.manage";
         }
         let base = tab.split('/').next().unwrap_or(tab);
         return permission_for_admin_tab(base);
@@ -175,6 +246,9 @@ fn required_admin_permission_for_path(path: &str, method: &Method) -> &'static s
     }
     if path.starts_with("/api/image/") {
         return "servers.create";
+    }
+    if path == "/api/admin/change-password" {
+        return "admin.access";
     }
     if path == "/api/admin/users" || path.starts_with("/api/admin/users/") {
         return "users.manage";
@@ -194,10 +268,10 @@ fn required_admin_permission_for_path(path: &str, method: &Method) -> &'static s
     if path.starts_with("/api/admin/updates/") {
         return "panel.update";
     }
-    if path == "/api/admin/settings" || path == "/api/admin/db-integrity" {
-        return "panel.settings";
-    }
-    if path == "/api/admin/notifications/test" {
+    if path == "/api/admin/settings"
+        || path == "/api/admin/db-integrity"
+        || path == "/api/admin/notifications/test"
+    {
         return "panel.settings";
     }
     if path.starts_with("/api/admin/storage/") {
@@ -209,7 +283,10 @@ fn required_admin_permission_for_path(path: &str, method: &Method) -> &'static s
     if path == "/api/admin/theme/favicon" {
         return "theme.manage";
     }
-    if path == "/api/admin/overview" || path == "/api/admin/containers" || path == "/api/admin/stop-all" {
+    if path == "/api/admin/overview"
+        || path == "/api/admin/containers"
+        || path == "/api/admin/stop-all"
+    {
         return "containers.manage";
     }
     if path.starts_with("/api/admin/servers/") {
@@ -236,30 +313,45 @@ pub async fn role_has_read_permission(state: &AppState, role: &str, permission: 
     }
 }
 
-/// Extract client IP from X-Forwarded-For / X-Real-IP headers, falling back to socket address.
-pub fn client_ip(headers: &HeaderMap, addr: ConnectInfo<SocketAddr>) -> String {
-    let remote_ip = addr.0.ip();
-
-    // Only honor forwarding headers when the direct peer is a trusted proxy.
-    // This prevents clients from spoofing X-Forwarded-For/X-Real-IP directly.
-    let trusted_proxy = match remote_ip {
+fn is_trusted_proxy_ip(ip: IpAddr) -> bool {
+    match ip {
         IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
-        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
-    };
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.is_loopback() || v4.is_private() || v4.is_link_local();
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback() || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
 
-    if trusted_proxy {
-        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            if let Some(first) = xff.split(',').next() {
-                let ip = first.trim();
-                if !ip.is_empty() {
-                    return ip.to_string();
-                }
+/// Extracts the real client IP from `X-Real-IP` / `X-Forwarded-For` when behind a trusted local proxy.
+///
+/// Security:
+/// - Never trusts forwarding headers from non-private/non-loopback peers.
+/// - Prefers `X-Real-IP` (set directly to `$remote_addr` by nginx, not client-spoofable).
+/// - When falling back to `X-Forwarded-For`, walks **right-to-left** to find the rightmost
+///   non-trusted-proxy IP (so an attacker prepending `X-Forwarded-For: 1.2.3.4` cannot spoof their IP).
+pub fn extract_client_ip(headers: &HeaderMap, remote_ip: IpAddr) -> String {
+    if is_trusted_proxy_ip(remote_ip) {
+        if let Some(real) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+            let trimmed = real.trim();
+            if let Ok(parsed) = trimmed.parse::<IpAddr>() {
+                return parsed.to_string();
             }
         }
 
-        if let Some(real) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
-            let ip = real.trim();
-            if !ip.is_empty() {
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            let parsed_ips: Vec<IpAddr> = xff
+                .split(',')
+                .filter_map(|part| part.trim().parse::<IpAddr>().ok())
+                .collect();
+
+            if let Some(ip) = parsed_ips.iter().rev().find(|ip| !is_trusted_proxy_ip(**ip)) {
+                return ip.to_string();
+            }
+            if let Some(ip) = parsed_ips.last() {
                 return ip.to_string();
             }
         }
@@ -268,11 +360,17 @@ pub fn client_ip(headers: &HeaderMap, addr: ConnectInfo<SocketAddr>) -> String {
     remote_ip.to_string()
 }
 
-/// Extract User-Agent header as a string (truncated to 256 chars).
+/// Extract client IP from `X-Real-IP` / `X-Forwarded-For` headers, falling back to socket address.
+pub fn client_ip(headers: &HeaderMap, addr: ConnectInfo<SocketAddr>) -> String {
+    extract_client_ip(headers, addr.0.ip())
+}
+
+/// Extract User-Agent header as a string (truncated safely to 256 bytes).
 pub fn user_agent(headers: &HeaderMap) -> String {
-    headers.get("user-agent")
+    headers
+        .get("user-agent")
         .and_then(|v| v.to_str().ok())
-        .map(|s| if s.len() > 256 { &s[..256] } else { s })
+        .map(|s| crate::path_guard::truncate_utf8(s, 256))
         .unwrap_or("")
         .to_string()
 }
@@ -297,12 +395,7 @@ pub fn service_api_key_from_headers(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-/// Returns true when request provides a valid service API key.
-///
-/// Key sources (priority):
-/// 1. panel setting `service_api_key`
-/// 2. env `YUNEXAL_API_KEY`
-/// 3. env `PANEL_API_KEY`
+/// Returns true when request provides a valid service API key (constant-time comparison).
 pub async fn is_service_api_request_authorized(state: &AppState, headers: &HeaderMap) -> bool {
     let provided = match service_api_key_from_headers(headers) {
         Some(v) => v,
@@ -319,7 +412,8 @@ pub async fn is_service_api_request_authorized(state: &AppState, headers: &Heade
             .unwrap_or_default()
     };
 
-    !configured.trim().is_empty() && provided == configured.trim()
+    let expected = configured.trim();
+    !expected.is_empty() && constant_time_eq(provided.as_bytes(), expected.as_bytes())
 }
 
 /// Returns the username stored in the session cookie, if any.
@@ -343,18 +437,39 @@ pub async fn session_user_id(state: &AppState, jar: &PrivateCookieJar) -> Option
     session_user(state, jar).await.map(|u| u.id)
 }
 
-/// Returns true if the current session belongs to an admin/root user.
+/// Returns true if the current session belongs to a user with admin area access.
 pub async fn is_admin_session(state: &AppState, jar: &PrivateCookieJar) -> bool {
     let user = match session_user(state, jar).await {
         Some(u) => u,
         _ => return false,
     };
-    role_has_permission(state, &user.role, "admin.access").await
+    role_has_read_permission(state, &user.role, "admin.access").await
 }
 
 /// Returns true if the current session belongs to the root user.
 pub async fn is_root_session(state: &AppState, jar: &PrivateCookieJar) -> bool {
     matches!(session_user(state, jar).await, Some(u) if u.role == "root")
+}
+
+/// Role privilege level for audit IP masking: 0 = regular user, 1 = admin role, 2 = root.
+pub async fn viewer_role_level(state: &AppState, jar: &PrivateCookieJar) -> u8 {
+    if is_root_session(state, jar).await {
+        2
+    } else if is_admin_session(state, jar).await {
+        1
+    } else {
+        0
+    }
+}
+
+pub fn actor_role_level(role: &str, admin_roles: &HashSet<String>) -> u8 {
+    if role == "root" {
+        2
+    } else if role == "admin" || admin_roles.contains(role) {
+        1
+    } else {
+        0
+    }
 }
 
 pub async fn session_has_permission(state: &AppState, jar: &PrivateCookieJar, permission: &str) -> bool {
@@ -364,30 +479,38 @@ pub async fn session_has_permission(state: &AppState, jar: &PrivateCookieJar, pe
     }
 }
 
-/// Middleware: redirects to /login if not authenticated or if user was deleted.
+pub async fn session_has_read_permission(state: &AppState, jar: &PrivateCookieJar, permission: &str) -> bool {
+    match session_user(state, jar).await {
+        Some(u) => role_has_read_permission(state, &u.role, permission).await,
+        None => false,
+    }
+}
+
+/// Middleware: redirects to /login (or returns 401 JSON for /api/*) if not authenticated.
 pub async fn require_auth(
     State(state): State<AppState>,
     jar: PrivateCookieJar,
     request: Request,
     next: Next,
 ) -> impl IntoResponse {
+    let path = request.uri().path().to_string();
     match session_context(&state, &jar).await {
         Some(ctx) => {
             let _ = db::touch_user_session(&state.db, &ctx.session_id).await;
             next.run(request).await.into_response()
         }
-        None => login_redirect_with_cookie_clear(jar),
+        None => unauthenticated_response(jar, &path),
     }
 }
 
-/// Returns true if the session user is admin or owns the server with the given db_id.
+/// Returns true if the session user has global server access, owns the server, or is an active member.
 pub async fn can_access_server(state: &AppState, jar: &PrivateCookieJar, db_id: i64) -> bool {
     let user = match session_user(state, jar).await {
         Some(u) => u,
         _ => return false,
     };
 
-    if role_has_permission(state, &user.role, "servers.global_access").await {
+    if role_has_read_permission(state, &user.role, "servers.global_access").await {
         return true;
     }
 
@@ -405,7 +528,8 @@ pub async fn can_access_server(state: &AppState, jar: &PrivateCookieJar, db_id: 
 
 /// Checks access to a specific server capability for the current session user.
 ///
-/// Owners and users with global server access bypass member-level capability checks.
+/// Owners and users with global server access (`write` for mutations, `read`/`write` for reads)
+/// bypass member-level capability checks.
 pub async fn can_access_server_permission(
     state: &AppState,
     jar: &PrivateCookieJar,
@@ -418,7 +542,12 @@ pub async fn can_access_server_permission(
         _ => return false,
     };
 
-    if role_has_permission(state, &user.role, "servers.global_access").await {
+    let global_ok = if require_write {
+        role_has_permission(state, &user.role, "servers.global_access").await
+    } else {
+        role_has_read_permission(state, &user.role, "servers.global_access").await
+    };
+    if global_ok {
         return true;
     }
 
@@ -440,29 +569,73 @@ pub async fn can_access_server_permission(
     }
 }
 
-/// Middleware: redirects to / if not admin, or /login if user was deleted.
+/// Middleware for admin routes: enforces `admin.access` AND per-route RBAC (`read` for GET/HEAD,
+/// `write` for POST/PUT/PATCH/DELETE).
 pub async fn require_admin(
     State(state): State<AppState>,
     jar: PrivateCookieJar,
     request: Request,
     next: Next,
 ) -> impl IntoResponse {
+    let path = request.uri().path().to_string();
+    let method = request.method().clone();
     match session_context(&state, &jar).await {
         Some(ctx) => {
             let _ = db::touch_user_session(&state.db, &ctx.session_id).await;
             let u = ctx.user;
-            if !role_has_permission(&state, &u.role, "admin.access").await {
-                return Redirect::to("/").into_response();
+            if !role_has_read_permission(&state, &u.role, "admin.access").await {
+                return forbidden_response(&path, "/");
             }
 
-            let req_perm = required_admin_permission_for_path(request.uri().path(), request.method());
-            let can_read = role_has_read_permission(&state, &u.role, req_perm).await;
-            if req_perm != "admin.access" && !can_read {
-                return Redirect::to("/admin").into_response();
+            let req_perm = required_admin_permission_for_path(&path, &method);
+            let is_read_method = matches!(method, Method::GET | Method::HEAD);
+
+            // Own-password change is allowed for any authenticated admin with admin.access.
+            if path == "/api/admin/change-password" {
+                return next.run(request).await.into_response();
+            }
+
+            if req_perm != "admin.access" {
+                let allowed = if is_read_method {
+                    role_has_read_permission(&state, &u.role, req_perm).await
+                } else {
+                    role_has_permission(&state, &u.role, req_perm).await
+                };
+                if !allowed {
+                    return forbidden_response(&path, "/admin");
+                }
+            } else if !is_read_method && !role_has_permission(&state, &u.role, "admin.access").await {
+                return forbidden_response(&path, "/admin");
             }
 
             next.run(request).await.into_response()
         }
-        None => login_redirect_with_cookie_clear(jar), // invalid/legacy cookie or deleted user
+        None => unauthenticated_response(jar, &path),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn extract_client_ip_prevents_xff_spoofing_behind_nginx() {
+        let mut headers = HeaderMap::new();
+        // Attacker sent X-Forwarded-For: 1.2.3.4; nginx appended real IP 203.0.113.42
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.2.3.4, 203.0.113.42"),
+        );
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(extract_client_ip(&headers, loopback), "203.0.113.42");
+
+        // X-Real-IP takes priority over spoofable XFF chain
+        headers.insert("x-real-ip", HeaderValue::from_static("198.51.100.7"));
+        assert_eq!(extract_client_ip(&headers, loopback), "198.51.100.7");
+
+        // Untrusted public peer cannot spoof either header
+        let public_peer: IpAddr = "198.51.100.99".parse().unwrap();
+        assert_eq!(extract_client_ip(&headers, public_peer), "198.51.100.99");
     }
 }

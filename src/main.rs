@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use tracing::{info, warn};
 use axum_extra::extract::cookie::Key;
-use yunexal_panel::{crypto, db, docker, handlers, password, scheduler, sftp};
+use yunexal_panel::{crypto, db, docker, handlers, notifications, password, scheduler, sftp};
 use yunexal_panel::state::AppState;
 
 async fn auto_migrate_legacy_labels(pool: &sqlx::Pool<sqlx::Sqlite>, docker_client: &bollard::Docker) {
@@ -139,6 +139,15 @@ async fn main() -> Result<()> {
         });
     }
 
+    // Spawn background notification monitor (server_down, disk_high)
+    {
+        let notif_pool = pool.clone();
+        let notif_docker = docker_client.clone();
+        tokio::spawn(async move {
+            notifications::start_monitor(notif_pool, notif_docker).await;
+        });
+    }
+
     // 7. Start SFTP server (if enabled)
     if db::get_panel_setting_bool(&pool, "sftp_enabled").await {
         let sftp_port: u16 = db::get_panel_setting(&pool, "sftp_port")
@@ -167,8 +176,9 @@ async fn main() -> Result<()> {
         if !host_key_pem.is_empty() {
             let sftp_pool = pool.clone();
             let sftp_docker = docker_client.clone();
+            let sftp_attempts = state.login_attempts.clone();
             tokio::spawn(async move {
-                if let Err(e) = sftp::start(sftp_pool, sftp_docker, sftp_port, host_key_pem).await {
+                if let Err(e) = sftp::start(sftp_pool, sftp_docker, sftp_attempts, sftp_port, host_key_pem).await {
                     warn!("SFTP server error: {e}");
                 }
             });

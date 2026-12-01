@@ -6,6 +6,8 @@ pub mod host;
 pub mod compose;
 pub mod auth;
 pub mod password;
+pub mod path_guard;
+pub mod notifications;
 pub mod handlers;
 pub mod sftp;
 pub mod scheduler;

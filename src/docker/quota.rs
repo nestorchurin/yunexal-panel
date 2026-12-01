@@ -156,14 +156,14 @@ pub async fn apply_ext4_quota(volume_path: &Path, project_id: u32, limit_bytes: 
 
     let path_str = volume_path.to_string_lossy().to_string();
 
-    // Associate the directory tree with the project ID
+    // Associate the entire directory tree (including existing files) with the project ID
     let out = Command::new("chattr")
-        .args(["+P", "-p", &project_id.to_string(), &path_str])
+        .args(["-R", "+P", "-p", &project_id.to_string(), &path_str])
         .output()
         .await?;
     if !out.status.success() {
         bail!(
-            "chattr +P -p {} {}: {}",
+            "chattr -R +P -p {} {}: {}",
             project_id,
             path_str,
             String::from_utf8_lossy(&out.stderr).trim()

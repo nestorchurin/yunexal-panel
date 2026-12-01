@@ -9,37 +9,40 @@ pub type FileEntry = (String, Option<u64>);
 pub async fn list_files(_docker: &Docker, id: &str, path: &str) -> Result<Vec<FileEntry>> {
     let volume_path = volume_dir_to_path(id);
 
-    let rel_path = path.trim_start_matches('/');
-    let target_joined = volume_path.join(rel_path);
-    // Normalize ".." to prevent path traversal (defense in depth)
-    let mut target_path = std::path::PathBuf::new();
-    for component in target_joined.components() {
-        match component {
-            std::path::Component::ParentDir => { target_path.pop(); },
-            std::path::Component::CurDir    => {},
-            c => target_path.push(c),
-        }
-    }
-    if !target_path.starts_with(&volume_path) {
-        anyhow::bail!("Access denied: path traversal");
-    }
+    let target_path = crate::path_guard::resolve_confined_path(&volume_path, path, false)
+        .ok_or_else(|| anyhow::anyhow!("Access denied: path traversal"))?;
 
     if !target_path.exists() {
         return Ok(vec![]);
     }
 
-    let mut entries = tokio::fs::read_dir(target_path).await
-        .context(format!("Failed to read directory {:?}", rel_path))?;
+    let mut entries = tokio::fs::read_dir(&target_path)
+        .await
+        .context(format!("Failed to read directory {:?}", path))?;
     let mut files: Vec<FileEntry> = Vec::new();
 
     while let Some(entry) = entries.next_entry().await? {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.ends_with(".example") || name.ends_with(".test") { continue; }
-        if entry.file_type().await?.is_dir() {
+        let meta = match tokio::fs::symlink_metadata(entry.path()).await {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_dir() {
             files.push((format!("{}/", name), None));
+        } else if meta.file_type().is_symlink() {
+            // Only show symlinks that resolve strictly inside the volume root
+            if let Some(resolved) =
+                crate::path_guard::resolve_confined_path(&volume_path, &format!("{}/{}", path.trim_end_matches('/'), name), false)
+            {
+                if resolved.is_dir() {
+                    files.push((format!("{}/", name), None));
+                } else {
+                    let size = tokio::fs::metadata(&resolved).await.ok().map(|m| m.len());
+                    files.push((name, size));
+                }
+            }
         } else {
-            let size = entry.metadata().await.ok().map(|m| m.len());
-            files.push((name, size));
+            files.push((name, Some(meta.len())));
         }
     }
 

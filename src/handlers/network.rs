@@ -410,7 +410,7 @@ pub async fn api_toggle_port_ufw(
     };
 
     match ufw_result {
-        Ok(out) if out.status.success() || !body.block => {
+        Ok(out) if out.status.success() => {
             if let Err(e) = db::set_port_ufw_blocked(&state.db, db_id, body.host_port as i64, body.container_port as i64, body.block).await {
                 error!("api_toggle_port_ufw set_port_ufw_blocked: {}", e);
             }
@@ -420,6 +420,14 @@ pub async fn api_toggle_port_ufw(
         }
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let combined = format!("{} {}", stderr, stdout);
+            if !body.block && combined.contains("Could not delete non-existent rule") {
+                let _ = db::set_port_ufw_blocked(&state.db, db_id, body.host_port as i64, body.container_port as i64, false).await;
+                let actor = auth::session_username(&jar).unwrap_or_default();
+                let _ = db::audit_log(&state.db, &actor, "net.ufw_toggle", &format!("#{}", db_id), &format!("port {} blocked=false", body.host_port), &ip, &auth::user_agent(&headers)).await;
+                return Json(serde_json::json!({"ok": true, "blocked": false})).into_response();
+            }
             if stderr.contains("password is required") || stderr.contains("Permission denied") || stderr.contains("not allowed") {
                 let user = std::env::var("USER").unwrap_or_else(|_| "yunexal".into());
                 let fix = host::sudoers_fix_command(

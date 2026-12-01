@@ -206,6 +206,7 @@ fn default_role_permissions(role: &str) -> &'static [&'static str] {
             "audit.read",
             "audit.view_ip",
             "panel.update",
+            "panel.settings",
             "storage.manage",
             "security.manage",
             "theme.manage",
@@ -454,6 +455,11 @@ pub async fn update_role_color(pool: &Pool<Sqlite>, role_name: &str, color: &str
 
 pub async fn delete_role(pool: &Pool<Sqlite>, role_name: &str) -> Result<()> {
     let mut tx = pool.begin().await.context("Failed to start role delete transaction")?;
+    sqlx::query("DELETE FROM role_permission_policy WHERE role_name = ?")
+        .bind(role_name)
+        .execute(&mut *tx)
+        .await
+        .context("Failed to delete role permission policy")?;
     sqlx::query("DELETE FROM role_permissions WHERE role_name = ?")
         .bind(role_name)
         .execute(&mut *tx)
@@ -669,10 +675,32 @@ pub async fn role_has_permission(pool: &Pool<Sqlite>, role_name: &str, permissio
     role_has_write_permission(pool, role_name, permission).await
 }
 
-/// Returns the set of role names that have admin.access (excluding "root" which is always privileged).
+pub fn policy_mode_rank(mode: &str) -> u8 {
+    match mode {
+        "write" => 2,
+        "read" => 1,
+        _ => 0,
+    }
+}
+
+/// Returns true if `role_name` has admin-level access (either `root`, `admin`, or `admin.access` policy).
+pub async fn role_is_privileged(pool: &Pool<Sqlite>, role_name: &str) -> bool {
+    if matches!(role_name, "root" | "admin") {
+        return true;
+    }
+    role_has_read_permission(pool, role_name, "admin.access")
+        .await
+        .unwrap_or(false)
+}
+
+/// Returns the set of role names that have `admin.access` (read or write), excluding `"root"`.
 pub async fn get_admin_role_names(pool: &Pool<Sqlite>) -> std::collections::HashSet<String> {
     let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT role_name FROM role_permissions WHERE permission_key = 'admin.access'"
+        "SELECT DISTINCT role_name FROM role_permission_policy \
+         WHERE permission = 'admin.access' AND mode IN ('read', 'write') AND role_name != 'root' \
+         UNION \
+         SELECT DISTINCT role_name FROM role_permissions \
+         WHERE permission = 'admin.access' AND role_name != 'root'",
     )
     .fetch_all(pool)
     .await

@@ -31,21 +31,42 @@ fn sanitized_upload_filename(filename: &str) -> String {
         .to_string()
 }
 
-fn chunk_upload_temp_path(upload_id: &str, fname: &str) -> std::path::PathBuf {
+fn chunk_upload_temp_path(db_id: i64, user_id: i64, upload_id: &str, fname: &str) -> std::path::PathBuf {
     let safe_id: String = upload_id.chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
         .take(96)
         .collect();
     let safe_id = if safe_id.is_empty() { "upload".to_string() } else { safe_id };
-    std::env::temp_dir().join(format!("yxchunk_{}_{}", safe_id, fname))
+    std::env::temp_dir().join(format!("yxchunk_s{}_u{}_{}_{}", db_id, user_id, safe_id, fname))
 }
 
-fn chunk_upload_dir(upload_id: &str, fname: &str) -> std::path::PathBuf {
-    chunk_upload_temp_path(upload_id, fname).with_extension("parts")
+fn chunk_upload_dir(db_id: i64, user_id: i64, upload_id: &str, fname: &str) -> std::path::PathBuf {
+    chunk_upload_temp_path(db_id, user_id, upload_id, fname).with_extension("parts")
 }
 
-fn chunk_part_path(upload_id: &str, fname: &str, chunk_index: u32) -> std::path::PathBuf {
-    chunk_upload_dir(upload_id, fname).join(format!("{:08}.part", chunk_index))
+fn chunk_part_path(db_id: i64, user_id: i64, upload_id: &str, fname: &str, chunk_index: u32) -> std::path::PathBuf {
+    chunk_upload_dir(db_id, user_id, upload_id, fname).join(format!("{:08}.part", chunk_index))
+}
+
+fn random_upload_token() -> String {
+    use rand::RngExt;
+    let bytes: [u8; 8] = rand::rng().random();
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn canon_vol_root(volume_path: &std::path::Path) -> std::path::PathBuf {
+    volume_path
+        .canonicalize()
+        .unwrap_or_else(|_| volume_path.to_path_buf())
+}
+
+fn strip_vol_prefix(volume_path: &std::path::Path, target: &std::path::Path) -> String {
+    let canon = canon_vol_root(volume_path);
+    target
+        .strip_prefix(&canon)
+        .or_else(|_| target.strip_prefix(volume_path))
+        .map(|p| p.display().to_string())
+        .unwrap_or_default()
 }
 
 async fn install_uploaded_file(
@@ -54,8 +75,9 @@ async fn install_uploaded_file(
     fname: &str,
     tmp_path: &std::path::Path,
 ) -> Result<(), String> {
+    let canon_root = canon_vol_root(volume_path);
     let file_path = dest_dir.join(fname);
-    if !file_path.starts_with(volume_path) {
+    if !file_path.starts_with(&canon_root) && !file_path.starts_with(volume_path) {
         return Err(format!("path traversal blocked: {fname}"));
     }
 
@@ -68,11 +90,12 @@ async fn install_uploaded_file(
         return Ok(());
     }
 
-    let mount_vol = format!("{}:/mnt:rw", volume_path.display());
+    let mount_vol = format!("{}:/mnt:rw", canon_root.display());
     let mount_tmp = format!("{}:/srcfile:ro", tmp_str);
-    let rel_dst = file_path.strip_prefix(volume_path)
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| fname.to_string());
+    let rel_dst = {
+        let r = strip_vol_prefix(volume_path, &file_path);
+        if r.is_empty() { fname.to_string() } else { r }
+    };
     let out = tokio::process::Command::new("docker")
         .args(["run", "--rm",
             "-v", &mount_tmp,
@@ -472,11 +495,20 @@ pub async fn edit_file_page(
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_string();
-    if filename.ends_with(".example") || filename.ends_with(".test") {
-        return Redirect::to(&format!("/servers/{}/files", db_id)).into_response();
-    }
     if !is_editable_file(&filename) {
         return Redirect::to(&format!("/servers/{}/files", db_id)).into_response();
+    }
+
+    // Cap editable file size at 5 MiB to prevent OOM when opening huge log files.
+    const MAX_EDIT_FILE_BYTES: u64 = 5 * 1024 * 1024;
+    if let Ok(meta) = tokio::fs::metadata(&file_path).await {
+        if meta.len() > MAX_EDIT_FILE_BYTES {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "File is too large to edit in browser (max 5 MiB). Download it instead.",
+            )
+                .into_response();
+        }
     }
 
     let container = match crate::docker::get_container(&state.docker, &docker_id).await {
@@ -546,9 +578,7 @@ pub async fn save_file_content(
     if !is_editable_file(&filename) {
         return (StatusCode::BAD_REQUEST, "This file type is not editable in the panel").into_response();
     }
-    let rel_path = file_path.strip_prefix(&volume_path)
-        .map(|p| p.display().to_string())
-        .unwrap_or_default();
+    let rel_path = strip_vol_prefix(&volume_path, &file_path);
 
     // Try direct write first.
     match tokio::fs::write(&file_path, form.content.as_bytes()).await {
@@ -639,9 +669,7 @@ pub async fn create_new_file(
         }
     };
     // Create directory via Docker if needed (root-owned volume)
-    let rel_dir = dir_path.strip_prefix(&volume_path)
-        .map(|p| p.display().to_string())
-        .unwrap_or_default();
+    let rel_dir = strip_vol_prefix(&volume_path, &dir_path);
     if !dir_path.exists() {
         let cmd = if rel_dir.is_empty() {
             "true".to_string()
@@ -662,9 +690,7 @@ pub async fn create_new_file(
         };
     }
 
-    let rel_file = file_path.strip_prefix(&volume_path)
-        .map(|p| p.display().to_string())
-        .unwrap_or_default();
+    let rel_file = strip_vol_prefix(&volume_path, &file_path);
 
     if create_folder {
         let create_result = tokio::fs::create_dir(&file_path).await;
@@ -704,13 +730,7 @@ pub async fn create_new_file(
 }
 
 fn is_safe_entry_name(name: &str) -> bool {
-    let n = name.trim();
-    if n.is_empty() { return false; }
-    if n == "." || n == ".." { return false; }
-    if n.contains('/') || n.contains('\\') || n.contains('\0') { return false; }
-    // Block traversal-like names such as ../foo or ..bar to avoid ambiguous handling.
-    if n.contains("..") { return false; }
-    true
+    crate::path_guard::is_safe_entry_name(name)
 }
 
 // ── Run a shell command inside Alpine with the volume mounted ───────────────
@@ -732,7 +752,7 @@ async fn docker_volume_cmd(volume_path: &std::path::Path, cmd: &str) -> Result<(
 
 /// Shell-escape a path segment for use inside single-quoted strings.
 fn sh_esc(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('\'', "'\\''")
+    crate::path_guard::sh_esc(s)
 }
 
 #[cfg(unix)]
@@ -838,59 +858,62 @@ pub async fn list_files_json(
 }
 
 // ── Helper to resolve and guard a volume-relative path ───────────────────────
-/// Joins `rel` onto `volume_path`, normalizes away any `..`/`.` components, and
-/// verifies the result is still inside `volume_path`.  Returns `None` on traversal.
+/// Resolves `rel` strictly inside `volume_path` (blocks `..`, symlink escapes, dangling symlinks).
 fn resolve_path(
     volume_path: &std::path::Path,
     rel: &str,
 ) -> Option<std::path::PathBuf> {
-    let rel = rel.trim_start_matches('/');
+    crate::path_guard::resolve_confined_path(volume_path, rel, false)
+}
 
-    // Canonical root gives us a stable confinement boundary for symlink checks.
-    let volume_root = volume_path
+/// Resolves `rel` inside `volume_path` without following the final symlink component (for delete/unlink).
+fn resolve_path_no_follow(
+    volume_path: &std::path::Path,
+    rel: &str,
+) -> Option<std::path::PathBuf> {
+    crate::path_guard::resolve_confined_path(volume_path, rel, true)
+}
+
+fn is_volume_root(volume_path: &std::path::Path, candidate: &std::path::Path) -> bool {
+    let canon_root = volume_path
         .canonicalize()
         .unwrap_or_else(|_| volume_path.to_path_buf());
+    candidate == canon_root || candidate == volume_path
+}
 
-    if rel.is_empty() {
-        return Some(volume_path.to_path_buf());
-    }
+async fn remove_confined_entry(
+    volume_path: &std::path::Path,
+    target: &std::path::Path,
+) -> Result<(), String> {
+    let meta = tokio::fs::symlink_metadata(target)
+        .await
+        .map_err(|e| e.to_string())?;
 
-    // Normalize `.` / `..` as relative components only.
-    let mut normalized_rel = std::path::PathBuf::new();
-    for component in std::path::Path::new(rel).components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if !normalized_rel.pop() {
-                    return None;
-                }
-            }
-            std::path::Component::Normal(c) => normalized_rel.push(c),
-            std::path::Component::RootDir | std::path::Component::Prefix(_) => return None,
-        }
-    }
-
-    let normalized = volume_path.join(&normalized_rel);
-    if !normalized.starts_with(volume_path) {
-        return None;
-    }
-
-    // Symlink-aware guard: if target exists, verify its canonical path; otherwise
-    // verify the canonical parent directory where the target would be created.
-    let guard_target = if normalized.exists() {
-        normalized.clone()
+    let direct_res = if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        tokio::fs::remove_file(target).await
     } else {
-        normalized.parent()?.to_path_buf()
+        tokio::fs::remove_dir_all(target).await
     };
 
-    let guard_canon = guard_target
-        .canonicalize()
-        .unwrap_or(guard_target);
-    if !guard_canon.starts_with(&volume_root) {
-        return None;
+    match direct_res {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let canon_root = volume_path
+                .canonicalize()
+                .unwrap_or_else(|_| volume_path.to_path_buf());
+            let rel = target
+                .strip_prefix(&canon_root)
+                .or_else(|_| target.strip_prefix(volume_path))
+                .map(|p| p.display().to_string())
+                .map_err(|_| "Cannot compute relative path for delete".to_string())?;
+            if rel.is_empty() {
+                return Err("Cannot delete volume root".to_string());
+            }
+            let cmd = format!("rm -rf -- '/mnt/{}'", sh_esc(&rel));
+            docker_volume_cmd(volume_path, &cmd).await
+        }
+        Err(e) => Err(e.to_string()),
     }
-
-    Some(normalized)
 }
 
 // ── DELETE a file or directory ────────────────────────────────────────────────
@@ -912,24 +935,20 @@ pub async fn delete_file(
     };
     let volume_dir = docker::get_volume_dir(&state.docker, &docker_id).await
         .unwrap_or_else(|_| docker_id.clone());
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let volume_path = cwd.join("volumes").join(&volume_dir);
+    let volume_path = docker::volume_dir_to_path(&volume_dir);
 
-    let target = match resolve_path(&volume_path, &query.path) {
+    let target = match resolve_path_no_follow(&volume_path, &query.path) {
         Some(p) => p,
         None => return (StatusCode::FORBIDDEN, "Access denied").into_response(),
     };
-    if !target.exists() {
+    if is_volume_root(&volume_path, &target) {
+        return (StatusCode::BAD_REQUEST, "Cannot delete volume root").into_response();
+    }
+    if tokio::fs::symlink_metadata(&target).await.is_err() {
         return (StatusCode::NOT_FOUND, "Not found").into_response();
     }
 
-    let result = if target.is_dir() {
-        tokio::fs::remove_dir_all(&target).await
-    } else {
-        tokio::fs::remove_file(&target).await
-    };
-
-    match result {
+    match remove_confined_entry(&volume_path, &target).await {
         Ok(_) => {
             let actor = auth::session_username(&jar).unwrap_or_default();
             let _ = db::audit_log(&state.db, &actor, "file.delete", &query.path, &format!("#{}", db_id), &ip, &auth::user_agent(&headers)).await;
@@ -941,7 +960,7 @@ pub async fn delete_file(
                 )]),
             ).into_response()
         }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
 }
 
@@ -966,25 +985,47 @@ pub async fn rename_file(
         .unwrap_or_else(|_| docker_id.clone());
     let volume_path = docker::volume_dir_to_path(&volume_dir);
 
-    let src = match resolve_path(&volume_path, &form.path) {
+    let src = match resolve_path_no_follow(&volume_path, &form.path) {
         Some(p) => p,
         None => return (StatusCode::FORBIDDEN, "Access denied").into_response(),
     };
+    if is_volume_root(&volume_path, &src) {
+        return (StatusCode::BAD_REQUEST, "Cannot rename root").into_response();
+    }
     let new_name = form.new_name.trim();
-    if new_name.is_empty() || new_name.contains('/') || new_name.contains('\\') {
+    if !is_safe_entry_name(new_name) {
         return (StatusCode::BAD_REQUEST, "Invalid name").into_response();
     }
     let dst = match src.parent() {
         Some(parent) => parent.join(new_name),
         None => return (StatusCode::BAD_REQUEST, "Cannot rename root").into_response(),
     };
-    if !dst.starts_with(&volume_path) {
+    let canon_root = volume_path
+        .canonicalize()
+        .unwrap_or_else(|_| volume_path.clone());
+    if !dst.starts_with(&canon_root) {
         return (StatusCode::FORBIDDEN, "Access denied").into_response();
     }
-    if dst.exists() {
+    if tokio::fs::symlink_metadata(&dst).await.is_ok() {
         return (StatusCode::CONFLICT, "Name already exists").into_response();
     }
-    match tokio::fs::rename(&src, &dst).await {
+    let rename_res = match tokio::fs::rename(&src, &dst).await {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let rel_src = src
+                .strip_prefix(&canon_root)
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            let rel_dst = dst
+                .strip_prefix(&canon_root)
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            let cmd = format!("mv -- '/mnt/{}' '/mnt/{}'", sh_esc(&rel_src), sh_esc(&rel_dst));
+            docker_volume_cmd(&volume_path, &cmd).await
+        }
+        Err(e) => Err(e.to_string()),
+    };
+    match rename_res {
         Ok(_) => {
             let actor = auth::session_username(&jar).unwrap_or_default();
             let _ = db::audit_log(&state.db, &actor, "file.rename", &form.path, &format!("#{} -> {}", db_id, new_name), &ip, &auth::user_agent(&headers)).await;
@@ -996,7 +1037,7 @@ pub async fn rename_file(
                 )]),
             ).into_response()
         }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
 }
 
@@ -1044,27 +1085,24 @@ pub async fn copy_file(
         let ext = src.extension().and_then(|s| s.to_str()).map(|e| format!(".{}", e)).unwrap_or_default();
         dst = dst_dir.join(format!("{}_copy{}", stem, ext));
     }
-    if !dst.starts_with(&volume_path) {
+    let canon_root = canon_vol_root(&volume_path);
+    if !dst.starts_with(&canon_root) && !dst.starts_with(&volume_path) {
         return (StatusCode::FORBIDDEN, "Access denied (dst path)").into_response();
     }
 
     let copy_result: Result<(), String> = if src.is_dir() {
         // Always use Docker for directory copy (cp -r)
-        let rel_src = src.strip_prefix(&volume_path)
-            .map(|p| p.display().to_string()).unwrap_or_default();
-        let rel_dst = dst.strip_prefix(&volume_path)
-            .map(|p| p.display().to_string()).unwrap_or_default();
-        let cmd = format!("cp -r '/mnt/{}' '/mnt/{}'", sh_esc(&rel_src), sh_esc(&rel_dst));
+        let rel_src = strip_vol_prefix(&volume_path, &src);
+        let rel_dst = strip_vol_prefix(&volume_path, &dst);
+        let cmd = format!("cp -r -- '/mnt/{}' '/mnt/{}'", sh_esc(&rel_src), sh_esc(&rel_dst));
         docker_volume_cmd(&volume_path, &cmd).await
     } else {
         match tokio::fs::copy(&src, &dst).await {
             Ok(_) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                let rel_src = src.strip_prefix(&volume_path)
-                    .map(|p| p.display().to_string()).unwrap_or_default();
-                let rel_dst = dst.strip_prefix(&volume_path)
-                    .map(|p| p.display().to_string()).unwrap_or_default();
-                let cmd = format!("cp '/mnt/{}' '/mnt/{}'", sh_esc(&rel_src), sh_esc(&rel_dst));
+                let rel_src = strip_vol_prefix(&volume_path, &src);
+                let rel_dst = strip_vol_prefix(&volume_path, &dst);
+                let cmd = format!("cp -- '/mnt/{}' '/mnt/{}'", sh_esc(&rel_src), sh_esc(&rel_dst));
                 docker_volume_cmd(&volume_path, &cmd).await
             }
             Err(e) => Err(e.to_string()),
@@ -1135,8 +1173,13 @@ pub async fn upload_files(
 
         let fname = sanitized_upload_filename(&filename);
 
-        // Always stream to a temp file first (volume dirs are root-owned)
-        let tmp_path = std::env::temp_dir().join(format!("yxupload_{}", fname));
+        // Stream to an isolated per-request temp file (prevents cross-tenant filename collisions).
+        let tmp_path = std::env::temp_dir().join(format!(
+            "yxupload_s{}_{}_{}",
+            db_id,
+            random_upload_token(),
+            fname
+        ));
         let mut f = match tokio::fs::File::create(&tmp_path).await {
             Ok(f) => f,
             Err(e) => { last_err = format!("tmp create failed: {e}"); continue; }
@@ -1216,21 +1259,24 @@ pub async fn upload_file_chunk(
     if !can_write_files(&state, &jar, db_id).await {
         return (StatusCode::FORBIDDEN, "Access denied").into_response();
     }
-    if query.total_chunks == 0 {
-        return (StatusCode::BAD_REQUEST, "total_chunks must be positive").into_response();
+    if query.total_chunks == 0 || query.total_chunks > 10_000 {
+        return (StatusCode::BAD_REQUEST, "total_chunks must be between 1 and 10000").into_response();
     }
     if query.chunk_index >= query.total_chunks {
         return (StatusCode::BAD_REQUEST, "chunk_index out of range").into_response();
     }
 
+    let user_id = match auth::session_user_id(&state, &jar).await {
+        Some(uid) => uid,
+        None => return (StatusCode::UNAUTHORIZED, "Not authenticated").into_response(),
+    };
     let docker_id = match db::get_container_id_by_server_id(&state.db, db_id).await.ok().flatten() {
         Some(cid) => cid,
         None => return (StatusCode::NOT_FOUND, "Server not found").into_response(),
     };
     let volume_dir = docker::get_volume_dir(&state.docker, &docker_id).await
         .unwrap_or_else(|_| docker_id.clone());
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let volume_path = cwd.join("volumes").join(&volume_dir);
+    let volume_path = docker::volume_dir_to_path(&volume_dir);
 
     let dest_dir = match resolve_path(&volume_path, &query.path) {
         Some(p) => p,
@@ -1241,11 +1287,11 @@ pub async fn upload_file_chunk(
     }
 
     let fname = sanitized_upload_filename(&query.filename);
-    let parts_dir = chunk_upload_dir(&query.upload_id, &fname);
+    let parts_dir = chunk_upload_dir(db_id, user_id, &query.upload_id, &fname);
     if let Err(e) = tokio::fs::create_dir_all(&parts_dir).await {
         return (StatusCode::INTERNAL_SERVER_ERROR, format!("tmp dir create failed: {e}")).into_response();
     }
-    let part_path = chunk_part_path(&query.upload_id, &fname, query.chunk_index);
+    let part_path = chunk_part_path(db_id, user_id, &query.upload_id, &fname, query.chunk_index);
 
     let mut open = tokio::fs::OpenOptions::new();
     open.create(true).write(true).truncate(true);
@@ -1277,18 +1323,21 @@ pub async fn finalize_file_upload(
     if !can_write_files(&state, &jar, db_id).await {
         return (StatusCode::FORBIDDEN, "Access denied").into_response();
     }
-    if query.total_chunks == 0 {
-        return (StatusCode::BAD_REQUEST, "total_chunks must be positive").into_response();
+    if query.total_chunks == 0 || query.total_chunks > 10_000 {
+        return (StatusCode::BAD_REQUEST, "total_chunks must be between 1 and 10000").into_response();
     }
 
+    let user_id = match auth::session_user_id(&state, &jar).await {
+        Some(uid) => uid,
+        None => return (StatusCode::UNAUTHORIZED, "Not authenticated").into_response(),
+    };
     let docker_id = match db::get_container_id_by_server_id(&state.db, db_id).await.ok().flatten() {
         Some(cid) => cid,
         None => return (StatusCode::NOT_FOUND, "Server not found").into_response(),
     };
     let volume_dir = docker::get_volume_dir(&state.docker, &docker_id).await
         .unwrap_or_else(|_| docker_id.clone());
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let volume_path = cwd.join("volumes").join(&volume_dir);
+    let volume_path = docker::volume_dir_to_path(&volume_dir);
 
     let dest_dir = match resolve_path(&volume_path, &query.path) {
         Some(p) => p,
@@ -1299,8 +1348,8 @@ pub async fn finalize_file_upload(
     }
 
     let fname = sanitized_upload_filename(&query.filename);
-    let parts_dir = chunk_upload_dir(&query.upload_id, &fname);
-    let tmp_path = chunk_upload_temp_path(&query.upload_id, &fname);
+    let parts_dir = chunk_upload_dir(db_id, user_id, &query.upload_id, &fname);
+    let tmp_path = chunk_upload_temp_path(db_id, user_id, &query.upload_id, &fname);
 
     let mut out = match tokio::fs::File::create(&tmp_path).await {
         Ok(f) => f,
@@ -1309,7 +1358,7 @@ pub async fn finalize_file_upload(
 
     use tokio::io::{AsyncWriteExt, AsyncReadExt};
     for idx in 0..query.total_chunks {
-        let part_path = chunk_part_path(&query.upload_id, &fname, idx);
+        let part_path = chunk_part_path(db_id, user_id, &query.upload_id, &fname, idx);
         if !part_path.exists() {
             let _ = tokio::fs::remove_file(&tmp_path).await;
             return (StatusCode::BAD_REQUEST, format!("missing chunk {}", idx + 1)).into_response();
@@ -1407,10 +1456,7 @@ pub async fn extract_archive(
         Some(p) => p.to_path_buf(),
         None => return (StatusCode::BAD_REQUEST, "Invalid path").into_response(),
     };
-    let rel_dir = arch_dir
-        .strip_prefix(&volume_path)
-        .map(|p| p.display().to_string())
-        .unwrap_or_default();
+    let rel_dir = strip_vol_prefix(&volume_path, &arch_dir);
     let archive_mount_path = if rel_dir.is_empty() {
         format!("/mnt/{}", arch_name)
     } else {
@@ -1595,7 +1641,7 @@ pub async fn create_archive(
 
     // Sanitize archive name
     let raw_name = form.name.trim();
-    if raw_name.is_empty() || raw_name.contains('/') || raw_name.contains('\\') || raw_name.starts_with('.') {
+    if !is_safe_entry_name(raw_name) || raw_name.starts_with('.') || raw_name.starts_with('-') {
         return (StatusCode::BAD_REQUEST, "Invalid archive name").into_response();
     }
     let archive_name = if raw_name.ends_with(".tar.gz") {
@@ -1613,7 +1659,7 @@ pub async fn create_archive(
             let item = resolve_path(&volume_path, line)?;
             if item.parent()? != base_dir { return None; }
             let name = item.file_name()?.to_str()?.to_string();
-            if name.is_empty() || name.contains('/') { return None; }
+            if !is_safe_entry_name(&name) { return None; }
             Some(name)
         })
         .collect();
@@ -1622,19 +1668,22 @@ pub async fn create_archive(
         return (StatusCode::BAD_REQUEST, "No valid items selected").into_response();
     }
 
-    let rel_dir = base_dir.strip_prefix(&volume_path)
+    let canon_root = volume_path.canonicalize().unwrap_or_else(|_| volume_path.clone());
+    let rel_dir = base_dir
+        .strip_prefix(&canon_root)
+        .or_else(|_| base_dir.strip_prefix(&volume_path))
         .map(|p| p.display().to_string())
         .unwrap_or_default();
     let cd_part = if rel_dir.is_empty() {
         "cd /mnt".to_string()
     } else {
-        format!("cd '/mnt/{}'", sh_esc(&rel_dir))
+        format!("cd -- '/mnt/{}'", sh_esc(&rel_dir))
     };
     let targets: String = names.iter()
-        .map(|n| format!("'{}'", sh_esc(n)))
+        .map(|n| format!("'./{}'", sh_esc(n)))
         .collect::<Vec<_>>()
         .join(" ");
-    let sh_cmd = format!("{} && tar czf '{}' {}", cd_part, sh_esc(&archive_name), targets);
+    let sh_cmd = format!("{} && tar czf './{}' -- {}", cd_part, sh_esc(&archive_name), targets);
 
     match docker_volume_cmd(&volume_path, &sh_cmd).await {
         Ok(_) => {
@@ -1677,16 +1726,17 @@ pub async fn bulk_delete(
     for line in form.paths.lines() {
         let p = line.trim();
         if p.is_empty() { continue; }
-        let target = match resolve_path(&volume_path, p) {
+        let target = match resolve_path_no_follow(&volume_path, p) {
             Some(t) => t,
             None => { errors.push(format!("Access denied: {}", p)); continue; }
         };
-        let res = if target.is_dir() {
-            tokio::fs::remove_dir_all(&target).await
-        } else {
-            tokio::fs::remove_file(&target).await
-        };
-        if let Err(e) = res { errors.push(format!("{}: {}", p, e)); }
+        if is_volume_root(&volume_path, &target) {
+            errors.push("Cannot delete volume root".to_string());
+            continue;
+        }
+        if let Err(e) = remove_confined_entry(&volume_path, &target).await {
+            errors.push(format!("{}: {}", p, e));
+        }
     }
     if !errors.is_empty() {
         return (StatusCode::INTERNAL_SERVER_ERROR, errors.join("\n")).into_response();
@@ -1739,8 +1789,9 @@ pub async fn move_file(
         Some(n) => n.to_string(),
         None => return (StatusCode::BAD_REQUEST, "Bad source name").into_response(),
     };
+    let canon_root = canon_vol_root(&volume_path);
     let dst = dst_dir.join(&fname);
-    if !dst.starts_with(&volume_path) {
+    if !dst.starts_with(&canon_root) && !dst.starts_with(&volume_path) {
         return (StatusCode::FORBIDDEN, "Access denied (dst path)").into_response();
     }
     if dst.exists() {
@@ -1750,11 +1801,9 @@ pub async fn move_file(
     match tokio::fs::rename(&src, &dst).await {
         Ok(_) => {}
         Err(e) => {
-            let rel_src = src.strip_prefix(&volume_path)
-                .map(|p| p.display().to_string()).unwrap_or_default();
-            let rel_dst = dst.strip_prefix(&volume_path)
-                .map(|p| p.display().to_string()).unwrap_or_default();
-            let cmd = format!("mv '/mnt/{}' '/mnt/{}'", sh_esc(&rel_src), sh_esc(&rel_dst));
+            let rel_src = strip_vol_prefix(&volume_path, &src);
+            let rel_dst = strip_vol_prefix(&volume_path, &dst);
+            let cmd = format!("mv -- '/mnt/{}' '/mnt/{}'", sh_esc(&rel_src), sh_esc(&rel_dst));
             if let Err(e2) = docker_volume_cmd(&volume_path, &cmd).await {
                 return (StatusCode::INTERNAL_SERVER_ERROR,
                     format!("Move failed: {} / {}", e, e2)).into_response();
@@ -1804,7 +1853,12 @@ pub async fn download_file(
     };
 
     let file_size = meta.len();
-    let filename = resolved.file_name().and_then(|n| n.to_str()).unwrap_or("download").to_string();
+    let raw_filename = resolved.file_name().and_then(|n| n.to_str()).unwrap_or("download");
+    let filename: String = raw_filename
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect();
+    let filename = if filename.is_empty() { "download".to_string() } else { filename };
     let encoded_name = urlencoding::encode(&filename).into_owned();
     let disposition = format!("attachment; filename=\"{}\"; filename*=UTF-8''{}",
         filename.replace('"', "\\\""), encoded_name);
@@ -1833,8 +1887,7 @@ pub async fn download_file(
             .header("Content-Length", length.to_string())
             .header("Accept-Ranges", "bytes")
             .body(body)
-            .unwrap()
-            .into_response();
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
 
     let file = match tokio::fs::File::open(&resolved).await {
@@ -1856,8 +1909,7 @@ pub async fn download_file(
         .header("Content-Length", file_size.to_string())
         .header("Accept-Ranges", "bytes")
         .body(body)
-        .unwrap()
-        .into_response()
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 fn parse_byte_range(header: &str, file_size: u64) -> Option<(u64, u64)> {
@@ -1916,19 +1968,22 @@ pub async fn download_bulk(
         return (StatusCode::BAD_REQUEST, "No valid items selected").into_response();
     }
 
-    let rel_dir = base_dir.strip_prefix(&volume_path)
+    let canon_root = volume_path.canonicalize().unwrap_or_else(|_| volume_path.clone());
+    let rel_dir = base_dir
+        .strip_prefix(&canon_root)
+        .or_else(|_| base_dir.strip_prefix(&volume_path))
         .map(|p| p.display().to_string())
         .unwrap_or_default();
     let cd_part = if rel_dir.is_empty() {
         "cd /mnt".to_string()
     } else {
-        format!("cd '/mnt/{}'", sh_esc(&rel_dir))
+        format!("cd -- '/mnt/{}'", sh_esc(&rel_dir))
     };
     let targets: String = names.iter()
-        .map(|n| format!("'{}'", sh_esc(n)))
+        .map(|n| format!("'./{}'", sh_esc(n)))
         .collect::<Vec<_>>()
         .join(" ");
-    let sh_cmd = format!("{} && tar czf - {}", cd_part, targets);
+    let sh_cmd = format!("{} && tar czf - -- {}", cd_part, targets);
 
     let mount_arg = format!("{}:/mnt:ro", volume_path.display());
     let mut child = match tokio::process::Command::new("docker")
@@ -1962,8 +2017,7 @@ pub async fn download_bulk(
         .header("Content-Type", "application/gzip")
         .header("Content-Disposition", "attachment; filename=\"download.tar.gz\"")
         .body(body)
-        .unwrap()
-        .into_response()
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 #[cfg(test)]

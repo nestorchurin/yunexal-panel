@@ -13,6 +13,10 @@ pub type LoginAttempts = Arc<DashMap<String, (u32, Instant)>>;
 pub const MAX_LOGIN_ATTEMPTS: u32 = 5;
 /// Lockout window in seconds — attempts reset after this.
 pub const LOGIN_WINDOW_SECS: u64 = 60;
+/// Threshold at which expired entries are pruned from `login_attempts`.
+const LOGIN_MAP_PRUNE_THRESHOLD: usize = 256;
+/// Hard upper bound to prevent unbounded memory growth under distributed IP floods.
+const LOGIN_MAP_MAX_ENTRIES: usize = 4096;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -48,9 +52,23 @@ impl AppState {
         }
     }
 
+    /// Evicts expired IP lockout entries so the map cannot grow without bound.
+    fn prune_expired_attempts(&self, now: Instant) {
+        self.login_attempts
+            .retain(|_, (_, last)| now.duration_since(*last).as_secs() <= LOGIN_WINDOW_SECS);
+        if self.login_attempts.len() >= LOGIN_MAP_MAX_ENTRIES {
+            // Still at cap after pruning expired entries — drop unlocked entries first.
+            self.login_attempts
+                .retain(|_, (count, _)| *count >= MAX_LOGIN_ATTEMPTS);
+        }
+    }
+
     /// Record a failed login attempt for the given IP. Returns true if now locked out.
     pub fn record_failed_login(&self, ip: &str) -> bool {
         let now = Instant::now();
+        if self.login_attempts.len() >= LOGIN_MAP_PRUNE_THRESHOLD {
+            self.prune_expired_attempts(now);
+        }
         let mut entry = self.login_attempts.entry(ip.to_string()).or_insert((0, now));
         let (count, last) = entry.value_mut();
         if now.duration_since(*last).as_secs() > LOGIN_WINDOW_SECS {

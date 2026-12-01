@@ -38,20 +38,26 @@ pub struct User {
 // ── DB init ──────────────────────────────────────────────────────────────────
 
 pub async fn init_db() -> Result<Pool<Sqlite>> {
-    let db_url = "sqlite://yunexal.db?mode=rwc";
+    init_db_with_url("sqlite://yunexal.db?mode=rwc").await
+}
 
+pub async fn init_db_with_url(db_url: &str) -> Result<Pool<Sqlite>> {
     let options = SqliteConnectOptions::from_str(db_url)?
-        .create_if_missing(true);
+        .create_if_missing(true)
+        .foreign_keys(true)
+        .busy_timeout(std::time::Duration::from_secs(5));
 
     let pool = SqlitePool::connect_with(options)
         .await
         .context("Failed to connect to database")?;
 
-    // WAL mode for better async concurrency
-    sqlx::query("PRAGMA journal_mode=WAL;")
-        .execute(&pool)
-        .await
-        .context("Failed to enable WAL mode")?;
+    // WAL mode for better async concurrency (ignored silently for in-memory DBs)
+    if !db_url.contains(":memory:") {
+        sqlx::query("PRAGMA journal_mode=WAL;")
+            .execute(&pool)
+            .await
+            .context("Failed to enable WAL mode")?;
+    }
 
     sqlx::query(
         r#"
