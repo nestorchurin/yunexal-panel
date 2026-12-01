@@ -20,6 +20,8 @@
 /yunex-release/
 /.build/
 /out/
+/frontend/node_modules/
+/sdk/ts/dist/
 
 # Logs and temporary files
 *.log
