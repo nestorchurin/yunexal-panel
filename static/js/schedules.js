@@ -2,6 +2,7 @@
 const SID = window.YU_SERVER_ID;
 let _editingId = null;
 let _modal = null;
+let _schedulesById = Object.create(null);
 const _scriptStepsEl = () => document.getElementById('m-script-steps');
 
 const _SCRIPT_STEP_INFO = {
@@ -58,11 +59,20 @@ async function loadSchedules() {
 
 function renderError(msg) {
     document.getElementById('sched-list').innerHTML =
-        `<div class="yu-panel" style="padding:2rem;text-align:center;color:var(--err);font-size:.85rem;">${msg}</div>`;
+        `<div class="yu-panel" style="padding:2rem;text-align:center;color:var(--err);font-size:.85rem;">${escHtml(msg)}</div>`;
+}
+
+function openModalById(id) {
+    const sched = _schedulesById[String(id)] || null;
+    openModal(sched);
 }
 
 function renderSchedules(list) {
     const el = document.getElementById('sched-list');
+    _schedulesById = Object.create(null);
+    for (const s of list) {
+        _schedulesById[String(s.id)] = s;
+    }
     if (!list.length) {
         el.innerHTML = `
         <div class="yu-panel" style="padding:2.5rem;text-align:center;">
@@ -73,7 +83,7 @@ function renderSchedules(list) {
     }
 
     el.innerHTML = list.map(s => `
-    <div class="yu-panel" id="sched-${s.id}" style="margin-bottom:.65rem;">
+    <div class="yu-panel" id="sched-${Number(s.id)}" style="margin-bottom:.65rem;">
         <div style="padding:.75rem 1rem;display:flex;align-items:center;gap:.75rem;flex-wrap:wrap;">
             <div style="flex:1;min-width:0;">
                 <div style="display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;margin-bottom:.25rem;">
@@ -89,24 +99,24 @@ function renderSchedules(list) {
                 ${s.task_type === 'script' ? `<div style="margin-top:.45rem;"><span class="con-sched-summary"><i class="bi bi-diagram-3"></i>${escHtml(scriptSummary(s.task_payload))}</span></div>` : ''}
             </div>
             <div style="display:flex;align-items:center;gap:.4rem;flex-shrink:0;">
-                <button class="btn-yu btn-yu-ghost" style="padding:.3rem .55rem;font-size:.75rem;" onclick="runNow(${s.id})" title="Run now">
+                <button class="btn-yu btn-yu-ghost" style="padding:.3rem .55rem;font-size:.75rem;" onclick="runNow(${Number(s.id)})" title="Run now">
                     <i class="bi bi-play-fill"></i>
                 </button>
-                <button class="btn-yu btn-yu-ghost" style="padding:.3rem .55rem;font-size:.75rem;" onclick="loadRuns(${s.id}, this)" title="Run history">
+                <button class="btn-yu btn-yu-ghost" style="padding:.3rem .55rem;font-size:.75rem;" onclick="loadRuns(${Number(s.id)}, this)" title="Run history">
                     <i class="bi bi-list-ul"></i>
                 </button>
-                <button class="btn-yu btn-yu-ghost" style="padding:.3rem .55rem;font-size:.75rem;" onclick="toggleEnabled(${s.id}, ${s.enabled}, this)" title="${s.enabled ? 'Disable' : 'Enable'}">
+                <button class="btn-yu btn-yu-ghost" style="padding:.3rem .55rem;font-size:.75rem;" onclick="toggleEnabled(${Number(s.id)}, ${Boolean(s.enabled)}, this)" title="${s.enabled ? 'Disable' : 'Enable'}">
                     <i class="bi bi-${s.enabled ? 'pause-fill' : 'play-circle'}"></i>
                 </button>
-                <button class="btn-yu btn-yu-ghost" style="padding:.3rem .55rem;font-size:.75rem;" onclick="openModal(${JSON.stringify(s).replace(/"/g,'&quot;')})" title="Edit">
+                <button class="btn-yu btn-yu-ghost" style="padding:.3rem .55rem;font-size:.75rem;" onclick="openModalById(${Number(s.id)})" title="Edit">
                     <i class="bi bi-pencil"></i>
                 </button>
-                <button class="btn-yu btn-yu-ghost" style="padding:.3rem .55rem;font-size:.75rem;color:var(--err);" onclick="deleteSchedule(${s.id}, '${escHtml(s.name)}')" title="Delete">
+                <button class="btn-yu btn-yu-ghost" style="padding:.3rem .55rem;font-size:.75rem;color:var(--err);" data-name="${escHtml(s.name)}" onclick="deleteSchedule(${Number(s.id)}, this.dataset.name)" title="Delete">
                     <i class="bi bi-trash3"></i>
                 </button>
             </div>
         </div>
-        <div id="runs-${s.id}" style="display:none;border-top:1px solid var(--bdr);padding:.6rem 1rem;font-size:.78rem;color:var(--muted);">
+        <div id="runs-${Number(s.id)}" style="display:none;border-top:1px solid var(--bdr);padding:.6rem 1rem;font-size:.78rem;color:var(--muted);">
             <i class="bi bi-hourglass-split" style="margin-right:.3rem;"></i>Loading…
         </div>
     </div>`).join('');
@@ -560,7 +570,7 @@ async function loadRuns(id, btn) {
     try {
         const r = await fetch(`/api/servers/${SID}/schedules/${id}/runs`);
         const d = await r.json();
-        if (!r.ok) { runsEl.innerHTML = `<span style="color:var(--err);">${d.error || 'Failed'}</span>`; return; }
+        if (!r.ok) { runsEl.innerHTML = `<span style="color:var(--err);">${escHtml(d.error || 'Failed')}</span>`; return; }
         const runs = d.runs || [];
         if (!runs.length) { runsEl.innerHTML = '<span style="color:var(--muted);">No runs yet.</span>'; return; }
         const statusColor = { success: '#10b981', error: '#ef4444', running: '#f59e0b' };
@@ -569,7 +579,7 @@ async function loadRuns(id, btn) {
         <div style="display:flex;flex-direction:column;gap:.35rem;">
             ${runs.map(r => `
             <div style="display:flex;gap:.75rem;align-items:flex-start;padding:.35rem .5rem;border-radius:7px;background:rgba(255,255,255,.02);border:1px solid rgba(255,255,255,.04);">
-                <span style="font-size:.72rem;color:${statusColor[r.status]||'#9ca3af'};font-weight:600;min-width:52px;flex-shrink:0;">${r.status.toUpperCase()}</span>
+                <span style="font-size:.72rem;color:${statusColor[r.status]||'#9ca3af'};font-weight:600;min-width:52px;flex-shrink:0;">${escHtml(String(r.status || '').toUpperCase())}</span>
                 <span style="font-size:.73rem;color:var(--muted);white-space:nowrap;flex-shrink:0;">${fmtTime(r.started_at)}</span>
                 ${r.output ? `<span style="font-size:.73rem;color:var(--txt);font-family:monospace;word-break:break-all;">${escHtml(r.output)}</span>` : ''}
             </div>`).join('')}
@@ -580,7 +590,7 @@ async function loadRuns(id, btn) {
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
 function escHtml(s) {
-    return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 
 function showToast(type, msg) {

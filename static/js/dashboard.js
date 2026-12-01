@@ -20,7 +20,7 @@ function _pillClass(state) {
 function buildCard(c) {
     const running = c.state === 'running';
     const del = _isAdmin
-        ? `<button class="btn-yu btn-yu-danger btn-yu-icon" onclick="dashDelete(${c.db_id},'${esc(c.name)}')" title="Delete"><i class="bi bi-trash"></i></button>`
+        ? `<button class="btn-yu btn-yu-danger btn-yu-icon" data-name="${esc(c.name)}" onclick="dashDelete(${Number(c.db_id)},this.dataset.name)" title="Delete"><i class="bi bi-trash"></i></button>`
         : '';
     const wrap = document.createElement('div');
     wrap.innerHTML = `<div class="col-md-6 col-xl-4"
@@ -53,7 +53,8 @@ function buildCard(c) {
           <i class="bi ${running ? 'bi-stop-fill' : 'bi-play-fill'}"></i> ${running ? 'Stop' : 'Start'}
         </button>
         <button class="btn-yu btn-yu-ghost btn-yu-icon"
-                onclick="openEditModal('${c.db_id}','${esc(c.name)}')"
+                data-id="${Number(c.db_id)}" data-name="${esc(c.name)}"
+                onclick="openEditModal(this.dataset.id,this.dataset.name)"
                 data-bs-toggle="modal" data-bs-target="#editServerModal" title="Edit">
           <i class="bi bi-pencil"></i>
         </button>

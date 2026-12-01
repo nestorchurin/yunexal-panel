@@ -202,7 +202,7 @@ function renderBackups(list, maxBackups) {
                     <i class="bi bi-download"></i>
                 </a>` : ''}
                 <button class="btn-yu btn-yu-ghost" style="padding:.3rem .55rem;font-size:.75rem;color:var(--err);"
-                        onclick="deleteBackup(${escHtml(JSON.stringify(b.name))})" title="Delete">
+                        data-name="${escHtml(b.name)}" onclick="deleteBackup(this.dataset.name)" title="Delete">
                     <i class="bi bi-trash3"></i>
                 </button>
             </div>
@@ -343,7 +343,7 @@ async function deleteBackup(name) {
 // ── Helpers ────────────────────────────────────────────────────────────────────
 
 function escHtml(s) {
-    return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 
 function showToast(type, msg) {

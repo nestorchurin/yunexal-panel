@@ -638,7 +638,7 @@ function _renderRolesNavList(roles, activeName) {
     host.innerHTML = roles.map(r => {
         const active = r.name === activeName;
         const color = _roleColor(r);
-        return `<button type="button" class="roles-nav-item ${active ? 'active' : ''}" onclick="goRoleEdit('${escAttr(r.name)}')">
+        return `<button type="button" class="roles-nav-item ${active ? 'active' : ''}" data-role="${escAttr(r.name)}" onclick="goRoleEdit(this.dataset.role)">
             <span class="roles-nav-main">
                 <span class="roles-nav-dot" style="background:${color};box-shadow:0 0 0 3px ${_hexToRgba(color, .18)};"></span>
                 <span class="roles-nav-name">${escHtml(r.name)}</span>
@@ -764,10 +764,10 @@ function _roleCardHtml(role) {
                     <span>Color</span>
                     <input type="color" value="${escAttr(roleColor)}" data-role="${escAttr(role.name)}" onchange="setRoleColor(this)" ${canEdit ? '' : 'disabled'} style="width:28px;height:22px;padding:0;border:none;background:transparent;cursor:${canEdit ? 'pointer' : 'not-allowed'};opacity:${canEdit ? '1' : '.55'};">
                 </label>
-                <button class="btn-yu btn-primary-yu btn-sm-yu" onclick="saveRolePermissions('${escAttr(role.name)}')" ${canEdit ? '' : 'disabled style="opacity:.55;cursor:not-allowed;"'}>
+                <button class="btn-yu btn-primary-yu btn-sm-yu" data-role="${escAttr(role.name)}" onclick="saveRolePermissions(this.dataset.role)" ${canEdit ? '' : 'disabled style="opacity:.55;cursor:not-allowed;"'}>
                     <i class="bi bi-save"></i> Save
                 </button>
-                <button class="btn-yu btn-danger-yu btn-sm-yu" onclick="deleteRole('${escAttr(role.name)}', ${Number(role.users_count || 0)})" ${canDelete ? '' : 'disabled style="opacity:.45;cursor:not-allowed;"'}>
+                <button class="btn-yu btn-danger-yu btn-sm-yu" data-role="${escAttr(role.name)}" onclick="deleteRole(this.dataset.role, ${Number(role.users_count || 0)})" ${canDelete ? '' : 'disabled style="opacity:.45;cursor:not-allowed;"'}>
                     <i class="bi bi-trash"></i>
                 </button>
             </div>
@@ -1073,8 +1073,8 @@ function _fillImageRow(tr, img) {
         <td data-el="in-use">${inUse}</td>
         <td style="text-align:right;">
             <div style="display:flex;gap:.4rem;justify-content:flex-end;">
-                <button class="btn-yu btn-ghost-yu btn-sm-yu" title="Edit ENV overrides" onclick="openEnvModal('${escAttr(img.full_id)}', '${escAttr(primaryRef)}')"><i class="bi bi-sliders"></i></button>
-                <button class="btn-yu btn-ghost-yu btn-sm-yu" title="Duplicate image" onclick="duplicateImage('${escAttr(img.full_id)}', '${escAttr(primaryRef)}')"><i class="bi bi-copy"></i></button>
+                <button class="btn-yu btn-ghost-yu btn-sm-yu" title="Edit ENV overrides" data-id="${escAttr(img.full_id)}" data-ref="${escAttr(primaryRef)}" onclick="openEnvModal(this.dataset.id, this.dataset.ref)"><i class="bi bi-sliders"></i></button>
+                <button class="btn-yu btn-ghost-yu btn-sm-yu" title="Duplicate image" data-id="${escAttr(img.full_id)}" data-ref="${escAttr(primaryRef)}" onclick="duplicateImage(this.dataset.id, this.dataset.ref)"><i class="bi bi-copy"></i></button>
                 <span data-el="del-btn">${delBtn}</span>
             </div>
         </td>`;
@@ -1084,7 +1084,7 @@ function _fillImageRow(tr, img) {
 function _imgDelBtn(img, primaryRef) {
     return img.in_use
         ? `<button class="btn-yu btn-danger-yu btn-sm-yu" disabled title="Image is in use" style="opacity:.4;"><i class="bi bi-trash"></i></button>`
-        : `<button class="btn-yu btn-danger-yu btn-sm-yu" onclick="deleteImage('${escAttr(img.full_id)}', '${escAttr(primaryRef)}')"><i class="bi bi-trash"></i></button>`;
+        : `<button class="btn-yu btn-danger-yu btn-sm-yu" data-id="${escAttr(img.full_id)}" data-ref="${escAttr(primaryRef)}" onclick="deleteImage(this.dataset.id, this.dataset.ref)"><i class="bi bi-trash"></i></button>`;
 }
 
 // Incremental update — called on every poll for EXISTING rows.
@@ -1808,8 +1808,8 @@ async function checkForUpdates() {
                         ${d.published_at ? `<div style="font-size:.72rem;color:var(--muted);margin-bottom:.35rem;">Published: ${escHtml(d.published_at.split('T')[0])}</div>` : ''}
                         ${d.changelog ? `<details style="margin-bottom:.5rem;"><summary style="font-size:.75rem;color:var(--muted);cursor:pointer;">Changelog</summary><pre style="font-size:.72rem;color:var(--txt);white-space:pre-wrap;margin:.3rem 0 0;max-height:200px;overflow:auto;">${escHtml(d.changelog)}</pre></details>` : ''}
                         <div style="display:flex;gap:.4rem;flex-wrap:wrap;">
-                            ${d.download_url ? `<button class="btn-yu btn-yu-primary" onclick="applyUpdate('${escAttr(d.download_url)}')" style="font-size:.76rem;padding:.3rem .7rem;"><i class="bi bi-download"></i> Download & Install</button>` : ''}
-                            ${d.release_url ? `<a href="${escAttr(d.release_url)}" target="_blank" class="btn-yu btn-yu-ghost" style="font-size:.76rem;padding:.3rem .7rem;text-decoration:none;"><i class="bi bi-github"></i> View Release</a>` : ''}
+                            ${d.download_url ? `<button class="btn-yu btn-yu-primary" data-url="${escAttr(d.download_url)}" data-checksum="${escAttr(d.checksum_url || '')}" onclick="applyUpdate(this.dataset.url, this.dataset.checksum)" style="font-size:.76rem;padding:.3rem .7rem;"><i class="bi bi-download"></i> Download & Install</button>` : ''}
+                            ${d.release_url ? `<a href="${escAttr(d.release_url)}" target="_blank" rel="noopener noreferrer" class="btn-yu btn-yu-ghost" style="font-size:.76rem;padding:.3rem .7rem;text-decoration:none;"><i class="bi bi-github"></i> View Release</a>` : ''}
                         </div>
                     </div>`;
             } else {
@@ -1840,7 +1840,7 @@ async function checkForUpdates() {
     }
 }
 
-async function applyUpdate(url) {
+async function applyUpdate(url, checksumUrl) {
     const box = document.getElementById('update-result');
     if (!confirm('This will download and replace the panel binary, then restart the service.\n\nContinue?')) return;
 
@@ -1851,7 +1851,10 @@ async function applyUpdate(url) {
             method: 'POST',
             credentials: 'same-origin',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ download_url: url }),
+            body: JSON.stringify({
+                download_url: url,
+                checksum_url: checksumUrl || undefined,
+            }),
         });
         const d = await res.json();
         if (d.ok) {
@@ -1873,10 +1876,10 @@ async function applyUpdate(url) {
 
 function escHtml(s) {
     if (!s) return '';
-    return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 function escAttr(s) {
-    return escHtml(s).replace(/'/g,'&#39;');
+    return escHtml(s);
 }
 
 // ── Storage stats ────────────────────────────────────────────────────────────

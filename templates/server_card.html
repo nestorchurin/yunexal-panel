@@ -42,14 +42,16 @@
                 </button>
                 {% endif %}
                 <button class="btn-yu btn-yu-ghost btn-yu-icon"
-                        onclick="openEditModal('{{ container.db_id }}', '{{ container.name }}')"
+                        data-id="{{ container.db_id }}" data-name="{{ container.name }}"
+                        onclick="openEditModal(this.dataset.id, this.dataset.name)"
                         data-bs-toggle="modal" data-bs-target="#editServerModal"
                         title="Edit">
                     <i class="bi bi-pencil"></i>
                 </button>
                 {% if is_admin %}
                 <button class="btn-yu btn-yu-danger btn-yu-icon"
-                        onclick="dashDelete('{{ container.db_id }}', '{{ container.name }}')"
+                        data-id="{{ container.db_id }}" data-name="{{ container.name }}"
+                        onclick="dashDelete(this.dataset.id, this.dataset.name)"
                         title="Delete">
                     <i class="bi bi-trash"></i>
                 </button>
