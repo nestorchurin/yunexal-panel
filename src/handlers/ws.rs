@@ -225,6 +225,10 @@ async fn handle_console_socket(
                     if !auth::is_session_still_active(&state_w, uid, sid).await {
                         break;
                     }
+                } else if let Some(uid) = user_id {
+                    if !matches!(db::find_user_by_id(&state_w.db, uid).await, Ok(Some(_))) {
+                        break;
+                    }
                 } else {
                     break;
                 }
@@ -329,6 +333,10 @@ async fn handle_stats_socket(
                 if ticks % 30 == 0 {
                     if let (Some(u), Some(s)) = (uid, sid.as_deref()) {
                         if !auth::is_session_still_active(&state, u, s).await {
+                            break;
+                        }
+                    } else if let Some(u) = uid {
+                        if !matches!(db::find_user_by_id(&state.db, u).await, Ok(Some(_))) {
                             break;
                         }
                     } else {

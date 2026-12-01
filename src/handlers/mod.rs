@@ -1,4 +1,5 @@
 pub mod admin;
+pub mod api_v1;
 pub mod auth;
 pub mod backups;
 pub mod create;
@@ -32,6 +33,29 @@ pub struct CspNonce(pub String);
 #[derive(Embed, Clone)]
 #[folder = "static/"]
 struct StaticAssets;
+
+/// Serve the embedded React + TypeScript SPA index.html with per-request CSP nonce injected.
+async fn serve_spa_index(
+    axum::Extension(CspNonce(nonce)): axum::Extension<CspNonce>,
+) -> impl IntoResponse {
+    match StaticAssets::get("dist/index.html") {
+        Some(f) => {
+            let raw = String::from_utf8_lossy(&f.data);
+            let html = raw
+                .replace("<script ", &format!("<script nonce=\"{nonce}\" "))
+                .replace(
+                    "</head>",
+                    &format!("<meta name=\"csp-nonce\" content=\"{nonce}\"></head>"),
+                );
+            Html(html).into_response()
+        }
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Html("<h1>Yunexal Panel UI bundle missing</h1><p>Build frontend first: <code>cd frontend &amp;&amp; npm run build</code></p>"),
+        )
+            .into_response(),
+    }
+}
 
 /// Serve a single embedded static file for root-level assets (manifest.json, sw.js).
 async fn serve_embedded(path: &str, content_type: &'static str) -> impl IntoResponse {
@@ -72,7 +96,7 @@ async fn serve_favicon(State(state): State<AppState>) -> impl IntoResponse {
 /// GET /api/theme/css — returns a tiny CSS file with the panel accent colour.
 async fn serve_theme_css(State(state): State<AppState>) -> impl IntoResponse {
     let accent = db::get_panel_setting(&state.db, "panel_accent").await;
-    let accent = if accent.is_empty() { "#7c3aed".to_string() } else { accent };
+    let accent = if accent.is_empty() { "#3b82f6".to_string() } else { accent };
     // Sanitise: only allow valid hex colours (#xxxxxx / #xxx) or CSS named colours (alpha-only)
     let safe_accent = if accent.starts_with('#')
         && accent.len() >= 4
@@ -81,7 +105,7 @@ async fn serve_theme_css(State(state): State<AppState>) -> impl IntoResponse {
     {
         accent.clone()
     } else {
-        "#7c3aed".to_string()
+        "#3b82f6".to_string()
     };
     let css = format!(":root {{ --accent: {safe_accent}; }}");
     (
@@ -103,7 +127,9 @@ async fn security_headers(
     let nonce = base64::engine::general_purpose::STANDARD.encode(buf);
     req.extensions_mut().insert(CspNonce(nonce.clone()));
 
-    let is_static = req.uri().path().starts_with("/static/") || req.uri().path() == "/favicon.ico";
+    let req_path = req.uri().path().to_string();
+    let is_hashed_asset = req_path.starts_with("/static/dist/assets/");
+    let is_static = req_path.starts_with("/static/") || req_path == "/favicon.ico";
 
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
@@ -113,12 +139,11 @@ async fn security_headers(
 
     let csp = format!(
         "default-src 'self'; \
-         script-src 'nonce-{nonce}' https://unpkg.com https://cdn.jsdelivr.net; \
-         script-src-attr 'unsafe-inline'; \
-         style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net; \
-         font-src 'self' https://fonts.gstatic.com https://cdn.jsdelivr.net; \
-         img-src 'self' data:; \
-         connect-src 'self' wss: ws: https://cdn.jsdelivr.net; \
+         script-src 'self' 'nonce-{nonce}'; \
+         style-src 'self' 'unsafe-inline'; \
+         font-src 'self' data:; \
+         img-src 'self' data: blob:; \
+         connect-src 'self' wss: ws:; \
          frame-ancestors 'none'; \
          base-uri 'self'; \
          form-action 'self'; \
@@ -136,7 +161,12 @@ async fn security_headers(
     h.insert("Cross-Origin-Embedder-Policy",   HeaderValue::from_static("credentialless"));
     h.insert("Cross-Origin-Resource-Policy",  HeaderValue::from_static("same-origin"));
     h.insert("X-Permitted-Cross-Domain-Policies", HeaderValue::from_static("none"));
-    if is_static {
+    if is_hashed_asset {
+        h.insert(
+            "Cache-Control",
+            HeaderValue::from_static("public, max-age=31536000, immutable"),
+        );
+    } else if is_static {
         h.insert(
             "Cache-Control",
             HeaderValue::from_static("public, max-age=3600"),
@@ -173,7 +203,7 @@ async fn fallback() -> impl IntoResponse {
 }
 
 use admin::{
-    admin_change_password, admin_edit_page, admin_page, admin_tab_page, admin_stop_all,
+    admin_change_password, admin_stop_all,
     api_admin_edit_container, api_create_role, api_create_user, api_delete_role, api_delete_user,
     api_list_roles, api_set_role_permissions, api_set_user_password, api_set_user_role,
     api_list_images, api_delete_image,
@@ -189,57 +219,72 @@ use admin::{
     api_admin_storage_change_fs, api_admin_storage_migrate,
     api_admin_db_integrity,
     api_admin_theme_favicon,
-    role_permissions_page,
 };
-use auth::{api_service_login, login_page, login_submit, logout};
-use create::{api_build_image_from_dockerfile, api_image_env, api_image_env_overrides, api_local_images, api_quota_check, create_server};
+use api_v1::{
+    api_admin_bootstrap, api_admin_server_detail, api_admin_users_list, api_me, api_meta,
+    api_openapi_spec, api_server_detail, api_server_networking,
+};
+use auth::{api_login, api_logout, api_service_login, login_submit, logout};
+use create::{api_build_image_from_dockerfile, api_create_server, api_image_env, api_image_env_overrides, api_local_images, api_quota_check, create_server};
 use dashboard::{
-    api_dashboard_json, api_user_devices, api_user_logout_device, dashboard, new_server_page,
+    api_dashboard_json, api_user_devices, api_user_logout_device,
     server_list_fragment,
 };
-use files::{bulk_delete, copy_file, create_archive, create_new_file, delete_file, download_bulk, download_file, edit_file_page, extract_archive, finalize_file_upload, list_files_api, list_files_json, move_file, rename_file, save_file_content, upload_file_chunk, upload_files};
-use network::{api_add_port, api_get_bandwidth, api_remove_port, api_set_bandwidth, api_tag_port, api_toggle_port, api_toggle_port_ufw, api_server_disk, networking_page};
+use files::{bulk_delete, copy_file, create_archive, create_new_file, delete_file, download_bulk, download_file, extract_archive, finalize_file_upload, list_files_api, list_files_json, move_file, read_file_json, rename_file, save_file_content, upload_file_chunk, upload_files};
+use network::{api_add_port, api_get_bandwidth, api_remove_port, api_set_bandwidth, api_tag_port, api_toggle_port, api_toggle_port_ufw, api_server_disk};
 use servers::{
     api_server_member_add, api_server_member_remove, api_server_member_set_permission,
     api_server_members_list,
-    console_page, delete_server, files_page, get_server_stats, kill_server, rename_server,
-    restart_server, server_audit_page, settings_page, start_server, stop_server, api_get_env,
+    delete_server, get_server_stats, kill_server, rename_server,
+    restart_server, start_server, stop_server, api_get_env,
     api_update_env, api_set_env_permission,
-    api_factory_reset, api_server_audit_download, api_server_audit_list, server_users_page,
+    api_factory_reset, api_server_audit_download, api_server_audit_list,
 };
 use schedules::{
-    schedules_page, api_list_schedules, api_create_schedule, api_update_schedule,
+    api_list_schedules, api_create_schedule, api_update_schedule,
     api_delete_schedule, api_toggle_schedule, api_list_runs, api_run_now,
 };
 use backups::{
-    backups_page, api_list_backups, api_create_backup, api_delete_backup, api_download_backup,
+    api_list_backups, api_create_backup, api_delete_backup, api_download_backup,
     api_restore_backup,
 };
 use ws::{console_ws, stats_ws};
 
 pub fn create_router(state: AppState) -> Router {
     let public = Router::new()
-        .route("/login", get(login_page).post(login_submit))
+        .route("/login", get(serve_spa_index).post(login_submit))
+        .route("/api/meta", get(api_meta))
+        .route("/api/openapi.json", get(api_openapi_spec))
+        .route("/api/auth/login", post(api_login))
+        .route("/api/auth/logout", post(api_logout))
         .route("/api/auth/service-login", post(api_service_login))
         .route("/logout", post(logout))
         .route("/favicon.ico", get(serve_favicon))
         .route("/api/theme/css", get(serve_theme_css));
 
-    // Routes accessible by any authenticated user
+    // Routes accessible by any authenticated user (cookie session or stateless SDK API key)
     let protected = Router::new()
-        // Dashboard
-        .route("/", get(dashboard))
+        // Identity & Dashboard
+        .route("/", get(serve_spa_index))
+        .route("/api/me", get(api_me))
         .route("/api/servers", get(server_list_fragment))
         .route("/api/dashboard", get(api_dashboard_json))
-        // Server pages
-        .route("/servers/{id}/console", get(console_page))
-        .route("/servers/{id}/files", get(files_page))
-        .route("/servers/{id}/audit", get(server_audit_page))
-        .route("/servers/{id}/settings", get(settings_page))
-        .route("/servers/{id}/networking", get(networking_page))
-        .route("/servers/{id}/users", get(server_users_page))
+        // Server SPA pages
+        .route("/servers/{id}", get(serve_spa_index))
+        .route("/servers/{id}/console", get(serve_spa_index))
+        .route("/servers/{id}/files", get(serve_spa_index))
+        .route("/servers/{id}/files/edit", get(serve_spa_index))
+        .route("/servers/{id}/audit", get(serve_spa_index))
+        .route("/servers/{id}/settings", get(serve_spa_index))
+        .route("/servers/{id}/networking", get(serve_spa_index))
+        .route("/servers/{id}/members", get(serve_spa_index))
+        .route("/servers/{id}/users", get(serve_spa_index))
+        .route("/servers/{id}/schedules", get(serve_spa_index))
+        .route("/servers/{id}/backups", get(serve_spa_index))
+        // Server JSON API
+        .route("/api/servers/{id}", get(api_server_detail))
+        .route("/api/servers/{id}/networking", get(api_server_networking))
         // Schedules
-        .route("/servers/{id}/schedules", get(schedules_page))
         .route("/api/servers/{id}/schedules", get(api_list_schedules).post(api_create_schedule))
         .route("/api/servers/{id}/schedules/{sid}/update", post(api_update_schedule))
         .route("/api/servers/{id}/schedules/{sid}/delete", post(api_delete_schedule))
@@ -247,7 +292,6 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/servers/{id}/schedules/{sid}/runs", get(api_list_runs))
         .route("/api/servers/{id}/schedules/{sid}/run-now", post(api_run_now))
         // Backups
-        .route("/servers/{id}/backups", get(backups_page))
         .route("/api/servers/{id}/backups", get(api_list_backups))
         .route("/api/servers/{id}/backups/create", post(api_create_backup))
         .route("/api/servers/{id}/backups/restore", post(api_restore_backup)
@@ -279,9 +323,9 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/servers/{id}/env/permissions", post(api_set_env_permission))
         .route("/api/servers/{id}/factory-reset", post(api_factory_reset))
         // File manager
-        .route("/servers/{id}/files/edit", get(edit_file_page))
         .route("/api/servers/{id}/files/list", get(list_files_api))
         .route("/api/servers/{id}/files/list-json", get(list_files_json))
+        .route("/api/servers/{id}/files/read", get(read_file_json))
         .route("/api/servers/{id}/files/save", post(save_file_content))
         .route("/api/servers/{id}/files/create", post(create_new_file))
         .route("/api/servers/{id}/files/delete", post(delete_file))
@@ -314,27 +358,30 @@ pub fn create_router(state: AppState) -> Router {
 
     // Routes accessible by admin only (create server, admin panel, user management)
     let admin_only = Router::new()
-        .route("/servers/new", get(new_server_page).post(create_server))
+        .route("/servers/new", get(serve_spa_index).post(create_server))
+        .route("/api/servers/create", post(api_create_server))
         .route("/api/image/env", get(api_image_env))
         .route("/api/image/env-overrides", get(api_image_env_overrides))
         .route("/api/image/local", get(api_local_images))
         .route("/api/image/build-dockerfile", post(api_build_image_from_dockerfile)
             .layer(axum::extract::DefaultBodyLimit::disable()))
         .route("/api/quota-check", get(api_quota_check))
-        .route("/admin", get(admin_page))
-        .route("/admin/", get(admin_page))
-        .route("/admin/{tab}", get(admin_tab_page))
-        .route("/admin/roles/{name}/edit", get(role_permissions_page))
-        .route("/admin/servers/{id}/edit", get(admin_edit_page))
+        .route("/admin", get(serve_spa_index))
+        .route("/admin/", get(serve_spa_index))
+        .route("/admin/{tab}", get(serve_spa_index))
+        .route("/admin/roles/{name}/edit", get(serve_spa_index))
+        .route("/admin/servers/{id}/edit", get(serve_spa_index))
+        .route("/api/admin/bootstrap", get(api_admin_bootstrap))
         .route("/api/admin/stop-all", post(admin_stop_all))
         .route("/api/admin/change-password", post(admin_change_password))
-        .route("/api/admin/users", post(api_create_user))
+        .route("/api/admin/users", get(api_admin_users_list).post(api_create_user))
         .route("/api/admin/users/{id}/delete", post(api_delete_user))
         .route("/api/admin/users/{id}/set-password", post(api_set_user_password))
         .route("/api/admin/users/{id}/set-role", post(api_set_user_role))
         .route("/api/admin/roles", get(api_list_roles).post(api_create_role))
         .route("/api/admin/roles/{name}/permissions", post(api_set_role_permissions))
         .route("/api/admin/roles/{name}/delete", post(api_delete_role))
+        .route("/api/admin/servers/{id}", get(api_admin_server_detail))
         .route("/api/admin/servers/{id}/edit", post(api_admin_edit_container))
         .route("/api/admin/images", get(api_list_images))
         .route("/api/admin/images/{ref}/delete", post(api_delete_image))

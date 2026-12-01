@@ -81,7 +81,7 @@ fn default_policy_from_permissions(permissions: &[String]) -> std::collections::
     map
 }
 
-fn default_role_color(role: &str) -> &'static str {
+pub(crate) fn default_role_color(role: &str) -> &'static str {
     match role {
         "root" => "#ef4444",
         "admin" => "#a78bfa",
@@ -347,7 +347,7 @@ async fn build_admin_template(state: &AppState, tab: String, username: String, n
 
 // ── Host system helpers ───────────────────────────────────────────────────────
 
-async fn host_proc_info() -> (String, String, String) {
+pub(crate) async fn host_proc_info() -> (String, String, String) {
     let kernel = tokio::fs::read_to_string("/proc/version")
         .await
         .ok()
@@ -378,7 +378,7 @@ async fn host_proc_info() -> (String, String, String) {
     (kernel, uptime, load)
 }
 
-async fn host_mem_info() -> (String, String, String, String) {
+pub(crate) async fn host_mem_info() -> (String, String, String, String) {
     let content = tokio::fs::read_to_string("/proc/meminfo").await.unwrap_or_default();
     let mut mem_total_kb  = 0u64;
     let mut mem_avail_kb  = 0u64;
@@ -403,17 +403,17 @@ async fn host_mem_info() -> (String, String, String, String) {
     )
 }
 
-struct ZramInfo {
-    active: bool,
-    devices: usize,
-    disk_mb: String,
-    orig_mb: String,
-    compr_mb: String,
-    ratio: String,
-    algorithm: String,
+pub(crate) struct ZramInfo {
+    pub(crate) active: bool,
+    pub(crate) devices: usize,
+    pub(crate) disk_mb: String,
+    pub(crate) orig_mb: String,
+    pub(crate) compr_mb: String,
+    pub(crate) ratio: String,
+    pub(crate) algorithm: String,
 }
 
-async fn host_zram_info() -> ZramInfo {
+pub(crate) async fn host_zram_info() -> ZramInfo {
     let empty = ZramInfo {
         active: false,
         devices: 0,

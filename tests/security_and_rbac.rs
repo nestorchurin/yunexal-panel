@@ -642,3 +642,208 @@ async fn db_integrity_fails_closed_when_docker_unreachable_and_update_apply_root
         .unwrap();
     assert_eq!(bad_url_upd.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn embedded_spa_csp_nonce_json_auth_and_openapi() {
+    let app = spawn_test_app().await;
+    let _root_id = seed_user(&app.state, "rootuser", "RootPass123!", "root").await;
+
+    // 1. Embedded React+TS SPA index served at /login with matching CSP nonce.
+    let spa_resp = app
+        .client
+        .get(format!("{}/login", app.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spa_resp.status(), StatusCode::OK);
+    let csp = spa_resp
+        .headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let html = spa_resp.text().await.unwrap();
+    assert!(html.contains("<div id=\"root\">"), "SPA mount element missing");
+    assert!(html.contains("/static/dist/assets/"), "built Vite asset link missing");
+    let nonce = html
+        .split("<meta name=\"csp-nonce\" content=\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("csp-nonce meta tag missing");
+    assert!(
+        csp.contains(&format!("'nonce-{nonce}'")),
+        "CSP header must contain the injected nonce"
+    );
+    assert!(
+        html.contains(&format!("<script nonce=\"{nonce}\" ")),
+        "module script tag must carry matching CSP nonce"
+    );
+
+    // 2. Public /api/meta and /api/openapi.json endpoints.
+    let meta: serde_json::Value = app
+        .client
+        .get(format!("{}/api/meta", app.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(meta["ok"], true);
+    assert_eq!(meta["sdk_version"], "1");
+
+    let spec: serde_json::Value = app
+        .client
+        .get(format!("{}/api/openapi.json", app.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(spec["openapi"], "3.1.0");
+    assert!(spec["paths"]["/api/me"].is_object());
+    assert!(spec["components"]["securitySchemes"]["BearerApiKey"].is_object());
+    assert!(spec["components"]["securitySchemes"]["ApiKeyHeader"].is_object());
+
+    // 3. JSON login -> /api/me -> JSON logout.
+    let login_resp = app
+        .client
+        .post(format!("{}/api/auth/login", app.base_url))
+        .json(&serde_json::json!({"username": "rootuser", "password": "RootPass123!"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    let cookie = extract_session_cookie(&login_resp);
+    let login_body: serde_json::Value = login_resp.json().await.unwrap();
+    assert_eq!(login_body["ok"], true);
+    assert_eq!(login_body["user"]["username"], "rootuser");
+
+    let me_resp: serde_json::Value = app
+        .client
+        .get(format!("{}/api/me", app.base_url))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me_resp["ok"], true);
+    assert_eq!(me_resp["user"]["is_root"], true);
+
+    let logout_resp = app
+        .client
+        .post(format!("{}/api/auth/logout", app.base_url))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout_resp.status(), StatusCode::OK);
+
+    // After logout, old session must be invalidated on /api/me.
+    let after_logout = app
+        .client
+        .get(format!("{}/api/me", app.base_url))
+        .header(COOKIE, &cookie)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_logout.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn stateless_sdk_api_key_auth_and_act_as_rbac() {
+    let app = spawn_test_app().await;
+    let root_id = seed_user(&app.state, "rootuser", "RootPass123!", "root").await;
+    let _admin_id = seed_user(&app.state, "adminuser", "AdminPass123!", "admin").await;
+
+    let api_key = "ynx_stateless_sdk_key_test_123456";
+    db::set_panel_setting(&app.state.db, "service_api_key", api_key)
+        .await
+        .unwrap();
+
+    // 1. Authorization: Bearer <key> resolves to root actor by default.
+    let me_root: serde_json::Value = app
+        .client
+        .get(format!("{}/api/me", app.base_url))
+        .header("Authorization", format!("Bearer {api_key}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me_root["ok"], true);
+    assert_eq!(me_root["user"]["username"], "rootuser");
+    assert_eq!(me_root["user"]["is_root"], true);
+
+    // 2. X-API-Key works on /api/admin/users and /api/admin/bootstrap.
+    let users_resp: serde_json::Value = app
+        .client
+        .get(format!("{}/api/admin/users", app.base_url))
+        .header("X-API-Key", api_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(users_resp["ok"], true);
+    assert_eq!(users_resp["users"].as_array().unwrap().len(), 2);
+
+    let boot_resp: serde_json::Value = app
+        .client
+        .get(format!("{}/api/admin/bootstrap", app.base_url))
+        .header("Authorization", format!("Bearer {api_key}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(boot_resp["ok"], true);
+    assert_eq!(boot_resp["settings"]["has_service_api_key"], true);
+
+    // 3. X-Act-As scopes caller to `adminuser` and still enforces RBAC (cannot reset root password!).
+    let me_admin: serde_json::Value = app
+        .client
+        .get(format!("{}/api/me", app.base_url))
+        .header("Authorization", format!("Bearer {api_key}"))
+        .header("X-Act-As", "adminuser")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me_admin["user"]["username"], "adminuser");
+    assert_eq!(me_admin["user"]["is_root"], false);
+
+    let blocked = app
+        .client
+        .post(format!(
+            "{}/api/admin/users/{}/set-password",
+            app.base_url, root_id
+        ))
+        .header("Authorization", format!("Bearer {api_key}"))
+        .header("X-Act-As", "adminuser")
+        .json(&serde_json::json!({"new_password": "ShouldFail123!"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+
+    // 4. Invalid Bearer key returns 401 JSON.
+    let bad = app
+        .client
+        .get(format!("{}/api/me", app.base_url))
+        .header("Authorization", "Bearer invalid-token")
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+}

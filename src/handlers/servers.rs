@@ -947,15 +947,28 @@ pub async fn start_server(
     Path(db_id): Path<i64>,
 ) -> impl IntoResponse {
     let ip = auth::client_ip(&headers, addr);
+    let json_mode = auth::wants_json(&headers);
     if !auth::can_access_server_permission(&state, &jar, db_id, "power", true).await {
+        if json_mode {
+            return (axum::http::StatusCode::FORBIDDEN, Json(serde_json::json!({"ok": false, "error": "Access denied"}))).into_response();
+        }
         return (axum::http::StatusCode::FORBIDDEN, "Access denied").into_response();
     }
     let is_admin = auth::is_admin_session(&state, &jar).await;
     let (docker_id, db_name) = match resolve_server(&state, db_id).await {
-        Ok(v) => v, Err(e) => return e.into_response(),
+        Ok(v) => v,
+        Err(e) => {
+            if json_mode {
+                return (axum::http::StatusCode::NOT_FOUND, Json(serde_json::json!({"ok": false, "error": e}))).into_response();
+            }
+            return e.into_response();
+        }
     };
     if let Err(e) = docker::start_container(&state.docker, &docker_id).await {
         error!("Failed to start container {}: {}", docker_id, e);
+        if json_mode {
+            return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"ok": false, "error": e.to_string()}))).into_response();
+        }
     } else {
         docker::reapply_bandwidth_limit(&state.docker, &docker_id).await;
         docker::reapply_isolation_rules(&state.docker, &docker_id).await;
@@ -963,8 +976,23 @@ pub async fn start_server(
         let _ = db::audit_log(&state.db, &actor, "server.start", &db_name, &format!("#{}", db_id), &ip, &auth::user_agent(&headers)).await;
     }
     match docker::get_container(&state.docker, &docker_id).await {
-        Ok(mut c) => { c.db_id = db_id; c.name = db_name.clone(); render(ServerCardTemplate { container: c, is_admin }).into_response() }
-        Err(e) => { error!("Failed to get container info {}: {}", docker_id, e); let mut ec = err_container(docker_id, db_id); ec.name = db_name; render(ServerCardTemplate { container: ec, is_admin }).into_response() }
+        Ok(mut c) => {
+            c.db_id = db_id;
+            c.name = db_name.clone();
+            if json_mode {
+                return Json(serde_json::json!({"ok": true, "state": c.state, "status": c.status})).into_response();
+            }
+            render(ServerCardTemplate { container: c, is_admin }).into_response()
+        }
+        Err(e) => {
+            error!("Failed to get container info {}: {}", docker_id, e);
+            if json_mode {
+                return Json(serde_json::json!({"ok": true, "state": "unknown", "status": "Error"})).into_response();
+            }
+            let mut ec = err_container(docker_id, db_id);
+            ec.name = db_name;
+            render(ServerCardTemplate { container: ec, is_admin }).into_response()
+        }
     }
 }
 
@@ -976,22 +1004,50 @@ pub async fn stop_server(
     Path(db_id): Path<i64>,
 ) -> impl IntoResponse {
     let ip = auth::client_ip(&headers, addr);
+    let json_mode = auth::wants_json(&headers);
     if !auth::can_access_server_permission(&state, &jar, db_id, "power", true).await {
+        if json_mode {
+            return (axum::http::StatusCode::FORBIDDEN, Json(serde_json::json!({"ok": false, "error": "Access denied"}))).into_response();
+        }
         return (axum::http::StatusCode::FORBIDDEN, "Access denied").into_response();
     }
     let is_admin = auth::is_admin_session(&state, &jar).await;
     let (docker_id, db_name) = match resolve_server(&state, db_id).await {
-        Ok(v) => v, Err(e) => return e.into_response(),
+        Ok(v) => v,
+        Err(e) => {
+            if json_mode {
+                return (axum::http::StatusCode::NOT_FOUND, Json(serde_json::json!({"ok": false, "error": e}))).into_response();
+            }
+            return e.into_response();
+        }
     };
     if let Err(e) = docker::stop_container(&state.docker, &docker_id).await {
         error!("Failed to stop container {}: {}", docker_id, e);
+        if json_mode {
+            return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"ok": false, "error": e.to_string()}))).into_response();
+        }
     } else {
         let actor = auth::session_username(&jar).unwrap_or_default();
         let _ = db::audit_log(&state.db, &actor, "server.stop", &db_name, &format!("#{}", db_id), &ip, &auth::user_agent(&headers)).await;
     }
     match docker::get_container(&state.docker, &docker_id).await {
-        Ok(mut c) => { c.db_id = db_id; c.name = db_name.clone(); render(ServerCardTemplate { container: c, is_admin }).into_response() }
-        Err(e) => { error!("Failed to get container info {}: {}", docker_id, e); let mut ec = err_container(docker_id, db_id); ec.name = db_name; render(ServerCardTemplate { container: ec, is_admin }).into_response() }
+        Ok(mut c) => {
+            c.db_id = db_id;
+            c.name = db_name.clone();
+            if json_mode {
+                return Json(serde_json::json!({"ok": true, "state": c.state, "status": c.status})).into_response();
+            }
+            render(ServerCardTemplate { container: c, is_admin }).into_response()
+        }
+        Err(e) => {
+            error!("Failed to get container info {}: {}", docker_id, e);
+            if json_mode {
+                return Json(serde_json::json!({"ok": true, "state": "unknown", "status": "Error"})).into_response();
+            }
+            let mut ec = err_container(docker_id, db_id);
+            ec.name = db_name;
+            render(ServerCardTemplate { container: ec, is_admin }).into_response()
+        }
     }
 }
 
@@ -1003,15 +1059,28 @@ pub async fn restart_server(
     Path(db_id): Path<i64>,
 ) -> impl IntoResponse {
     let ip = auth::client_ip(&headers, addr);
+    let json_mode = auth::wants_json(&headers);
     if !auth::can_access_server_permission(&state, &jar, db_id, "power", true).await {
+        if json_mode {
+            return (axum::http::StatusCode::FORBIDDEN, Json(serde_json::json!({"ok": false, "error": "Access denied"}))).into_response();
+        }
         return (axum::http::StatusCode::FORBIDDEN, "Access denied").into_response();
     }
     let is_admin = auth::is_admin_session(&state, &jar).await;
     let (docker_id, db_name) = match resolve_server(&state, db_id).await {
-        Ok(v) => v, Err(e) => return e.into_response(),
+        Ok(v) => v,
+        Err(e) => {
+            if json_mode {
+                return (axum::http::StatusCode::NOT_FOUND, Json(serde_json::json!({"ok": false, "error": e}))).into_response();
+            }
+            return e.into_response();
+        }
     };
     let _ = docker::stop_container(&state.docker, &docker_id).await;
     if let Err(e) = docker::start_container(&state.docker, &docker_id).await {
+        if json_mode {
+            return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"ok": false, "error": format!("Failed to restart: {}", e)}))).into_response();
+        }
         return format!("Failed to restart: {}", e).into_response();
     }
     docker::reapply_bandwidth_limit(&state.docker, &docker_id).await;
@@ -1019,8 +1088,20 @@ pub async fn restart_server(
     let actor = auth::session_username(&jar).unwrap_or_default();
     let _ = db::audit_log(&state.db, &actor, "server.restart", &db_name, &format!("#{}", db_id), &ip, &auth::user_agent(&headers)).await;
     match docker::get_container(&state.docker, &docker_id).await {
-        Ok(mut c) => { c.db_id = db_id; c.name = db_name.clone(); render(ServerCardTemplate { container: c, is_admin }).into_response() }
-        Err(_) => "Restarted".into_response(),
+        Ok(mut c) => {
+            c.db_id = db_id;
+            c.name = db_name.clone();
+            if json_mode {
+                return Json(serde_json::json!({"ok": true, "state": c.state, "status": c.status})).into_response();
+            }
+            render(ServerCardTemplate { container: c, is_admin }).into_response()
+        }
+        Err(_) => {
+            if json_mode {
+                return Json(serde_json::json!({"ok": true, "state": "running", "status": "Restarted"})).into_response();
+            }
+            "Restarted".into_response()
+        }
     }
 }
 
@@ -1032,21 +1113,46 @@ pub async fn kill_server(
     Path(db_id): Path<i64>,
 ) -> impl IntoResponse {
     let ip = auth::client_ip(&headers, addr);
+    let json_mode = auth::wants_json(&headers);
     if !auth::can_access_server_permission(&state, &jar, db_id, "power", true).await {
+        if json_mode {
+            return (axum::http::StatusCode::FORBIDDEN, Json(serde_json::json!({"ok": false, "error": "Access denied"}))).into_response();
+        }
         return (axum::http::StatusCode::FORBIDDEN, "Access denied").into_response();
     }
     let is_admin = auth::is_admin_session(&state, &jar).await;
     let (docker_id, db_name) = match resolve_server(&state, db_id).await {
-        Ok(v) => v, Err(e) => return e.into_response(),
+        Ok(v) => v,
+        Err(e) => {
+            if json_mode {
+                return (axum::http::StatusCode::NOT_FOUND, Json(serde_json::json!({"ok": false, "error": e}))).into_response();
+            }
+            return e.into_response();
+        }
     };
     if let Err(e) = docker::kill_container(&state.docker, &docker_id).await {
+        if json_mode {
+            return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"ok": false, "error": format!("Failed to kill: {}", e)}))).into_response();
+        }
         return format!("Failed to kill: {}", e).into_response();
     }
     let actor = auth::session_username(&jar).unwrap_or_default();
     let _ = db::audit_log(&state.db, &actor, "server.kill", &db_name, &format!("#{}", db_id), &ip, &auth::user_agent(&headers)).await;
     match docker::get_container(&state.docker, &docker_id).await {
-        Ok(mut c) => { c.db_id = db_id; c.name = db_name.clone(); render(ServerCardTemplate { container: c, is_admin }).into_response() }
-        Err(_) => "Killed".into_response(),
+        Ok(mut c) => {
+            c.db_id = db_id;
+            c.name = db_name.clone();
+            if json_mode {
+                return Json(serde_json::json!({"ok": true, "state": c.state, "status": c.status})).into_response();
+            }
+            render(ServerCardTemplate { container: c, is_admin }).into_response()
+        }
+        Err(_) => {
+            if json_mode {
+                return Json(serde_json::json!({"ok": true, "state": "exited", "status": "Killed"})).into_response();
+            }
+            "Killed".into_response()
+        }
     }
 }
 
@@ -1059,20 +1165,38 @@ pub async fn rename_server(
     Form(form): Form<RenameServerForm>,
 ) -> impl IntoResponse {
     let ip = auth::client_ip(&headers, addr);
+    let json_mode = auth::wants_json(&headers);
     if !auth::can_access_server_permission(&state, &jar, db_id, "settings", true).await {
+        if json_mode {
+            return (axum::http::StatusCode::FORBIDDEN, Json(serde_json::json!({"ok": false, "error": "Access denied"}))).into_response();
+        }
         return (axum::http::StatusCode::FORBIDDEN, "Access denied").into_response();
     }
     let is_admin = auth::is_admin_session(&state, &jar).await;
     let new_name = form.name.trim().to_string();
     if new_name.is_empty() {
+        if json_mode {
+            return (axum::http::StatusCode::BAD_REQUEST, Json(serde_json::json!({"ok": false, "error": "Name cannot be empty"}))).into_response();
+        }
         return (axum::http::StatusCode::BAD_REQUEST, "Name cannot be empty").into_response();
     }
     let (docker_id, _) = match resolve_server(&state, db_id).await {
-        Ok(v) => v, Err(e) => return e.into_response(),
+        Ok(v) => v,
+        Err(e) => {
+            if json_mode {
+                return (axum::http::StatusCode::NOT_FOUND, Json(serde_json::json!({"ok": false, "error": e}))).into_response();
+            }
+            return e.into_response();
+        }
     };
     // Check name uniqueness (exclude current container)
     match db::server_name_exists(&state.db, &new_name, Some(&docker_id)).await {
-        Ok(true) => return (axum::http::StatusCode::CONFLICT, "Name already taken").into_response(),
+        Ok(true) => {
+            if json_mode {
+                return (axum::http::StatusCode::CONFLICT, Json(serde_json::json!({"ok": false, "error": "Name already taken"}))).into_response();
+            }
+            return (axum::http::StatusCode::CONFLICT, "Name already taken").into_response();
+        }
         Err(e) => error!("server_name_exists: {}", e),
         _ => {}
     }
@@ -1082,6 +1206,9 @@ pub async fn rename_server(
     } else {
         let actor = auth::session_username(&jar).unwrap_or_default();
         let _ = db::audit_log(&state.db, &actor, "server.rename", &new_name, &format!("#{}", db_id), &ip, &auth::user_agent(&headers)).await;
+    }
+    if json_mode {
+        return Json(serde_json::json!({"ok": true, "id": db_id, "name": new_name})).into_response();
     }
     match docker::get_container(&state.docker, &docker_id).await {
         Ok(mut c) => { c.db_id = db_id; c.name = new_name; render(ServerCardTemplate { container: c, is_admin }).into_response() }
@@ -1097,10 +1224,16 @@ pub async fn delete_server(
     Path(db_id): Path<i64>,
 ) -> impl IntoResponse {
     let ip = auth::client_ip(&headers, addr);
+    let json_mode = auth::wants_json(&headers);
     let hx_redir = [(axum::http::header::HeaderName::from_static("hx-redirect"), "/")];
     let (docker_id, db_name) = match resolve_server(&state, db_id).await {
         Ok(v) => v,
-        Err(_) => return hx_redir,
+        Err(e) => {
+            if json_mode {
+                return (axum::http::StatusCode::NOT_FOUND, Json(serde_json::json!({"ok": false, "error": e}))).into_response();
+            }
+            return hx_redir.into_response();
+        }
     };
     // Resolve volume dir before removing the container
     let volume_dir = docker::get_volume_dir(&state.docker, &docker_id)
@@ -1147,7 +1280,10 @@ pub async fn delete_server(
     }
     let actor = auth::session_username(&jar).unwrap_or_default();
     let _ = db::audit_log(&state.db, &actor, "server.delete", &db_name, &format!("#{}", db_id), &ip, &auth::user_agent(&headers)).await;
-    hx_redir
+    if json_mode {
+        return Json(serde_json::json!({"ok": true, "id": db_id})).into_response();
+    }
+    hx_redir.into_response()
 }
 
 // ── Factory Reset ────────────────────────────────────────────────────────────

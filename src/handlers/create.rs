@@ -172,34 +172,18 @@ async fn validate_container_storage_base(path: &std::path::Path) -> Result<(), S
     Ok(())
 }
 
-pub async fn create_server(
-    State(state): State<AppState>,
-    jar: PrivateCookieJar,
+async fn create_server_inner(
+    state: &AppState,
+    jar: &PrivateCookieJar,
     addr: ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Extension(CspNonce(nonce)): Extension<CspNonce>,
-    Form(form): Form<CreateServerForm>,
-) -> impl IntoResponse {
-    let ip = auth::client_ip(&headers, addr);
-    // Load users once — every error render keeps the owner dropdown populated.
-    let users: Vec<UserInfo> = db::list_users(&state.db)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|u| UserInfo {
-            id: u.id,
-            uid: u.uid,
-            nickname: u.nickname,
-            username: u.username,
-            role: u.role,
-            created_at: u.created_at,
-        })
-        .collect();
+    headers: &HeaderMap,
+    form: CreateServerForm,
+) -> Result<(i64, String), (StatusCode, String, Option<String>)> {
+    let ip = auth::client_ip(headers, addr);
 
     macro_rules! err {
         ($msg:expr) => {{
-            return render(NewServerTemplate { users: users.clone(), error: Some($msg), fix_cmd: None, nonce: nonce.clone(), default_quota_gb: "15".to_string() })
-                .into_response();
+            return Err((StatusCode::BAD_REQUEST, $msg, None));
         }};
     }
 
@@ -256,9 +240,10 @@ pub async fn create_server(
             }
             if !conflicts.is_empty() {
                 let list = conflicts.join(", ");
-                err!(format!(
-                    "Port {} is already in use. Please choose a different port.",
-                    list
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!("Port {} is already in use. Please choose a different port.", list),
+                    None,
                 ));
             }
         }
@@ -284,7 +269,6 @@ pub async fn create_server(
     };
 
     // Apply image ENV overrides stored in the panel DB (admin saves by full sha256 ID; fall back to tag).
-    // DB values take precedence over YAML-supplied env (admin-defined defaults win).
     let image_full_id = image_info.id.as_deref().unwrap_or("");
     let db_env_str = {
         let by_id = if !image_full_id.is_empty() {
@@ -315,7 +299,6 @@ pub async fn create_server(
                 .filter_map(|l| l.split_once('=').map(|(k, _)| k))
                 .collect();
             let mut merged: Vec<String> = config.env.clone().unwrap_or_default();
-            // Remove existing YAML entries whose key is overridden by DB
             merged.retain(|e| {
                 let key = e.split_once('=').map(|(k, _)| k).unwrap_or(e.as_str());
                 !db_keys.contains(key)
@@ -334,14 +317,17 @@ pub async fn create_server(
 
     // Reject duplicate display names (SQLite uniqueness enforcement).
     let raw_name = form.name.trim().to_string();
+    if raw_name.is_empty() {
+        err!("Server name is required.".to_string());
+    }
     match db::server_name_exists(&state.db, &raw_name, None).await {
-        Ok(true) => return render(NewServerTemplate {
-            users: users.clone(),
-            error: Some(format!("A server named '{}' already exists. Choose a different name.", raw_name)),
-            fix_cmd: None,
-            nonce: nonce.clone(),
-            default_quota_gb: "15".to_string(),
-        }).into_response(),
+        Ok(true) => {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("A server named '{}' already exists. Choose a different name.", raw_name),
+                None,
+            ));
+        }
         Err(e) => warn!("server_name_exists check failed: {}", e),
         Ok(false) => {}
     }
@@ -401,14 +387,18 @@ pub async fn create_server(
     };
 
     let storage_unsafe_override = db::get_panel_setting_bool(&state.db, "storage_unsafe_override").await;
-    let is_root = auth::is_root_session(&state, &jar).await;
+    let is_root = auth::is_root_session(state, jar).await;
 
     // Security: validate any user-supplied YAML bind mounts BEFORE creating directories/containers.
     let mut host_config = config.host_config.clone().unwrap_or_default();
     let mut binds = host_config.binds.clone().unwrap_or_default();
     if !binds.is_empty() {
         if !is_root {
-            err!("Custom host bind mounts in YAML (`volumes:`) are restricted to root.".to_string());
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Custom host bind mounts in YAML (`volumes:`) are restricted to root.".to_string(),
+                None,
+            ));
         }
         for bind in &binds {
             let src = bind.split(':').next().unwrap_or("").trim();
@@ -460,7 +450,7 @@ pub async fn create_server(
             _ => err!("Selected owner user does not exist.".to_string()),
         }
     } else {
-        auth::session_user_id(&state, &jar).await.unwrap_or(0)
+        auth::session_user_id(state, jar).await.unwrap_or(0)
     };
 
     let volume_host_path = volumes_base.join(&volume_key);
@@ -477,13 +467,11 @@ pub async fn create_server(
         } else {
             None
         };
-        return render(NewServerTemplate {
-            users: users.clone(),
-            error: Some(format!("Failed to create volume directory: {}", e)),
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to create volume directory: {}", e),
             fix_cmd,
-            nonce: nonce.clone(),
-            default_quota_gb: "15".to_string(),
-        }).into_response();
+        ));
     }
 
     let has_user_binds = !binds.is_empty();
@@ -506,12 +494,9 @@ pub async fn create_server(
     });
     config.host_config = Some(host_config);
 
-    // Store volume key as a Docker label for future lookup.
-    // Also tag as yunexal-managed so the panel filters to only these containers.
     let mut labels = std::collections::HashMap::new();
     labels.insert("yunexal.managed".to_string(), "true".to_string());
     labels.insert("yunexal.volume_dir".to_string(), volume_key.clone());
-    // Persist disk_limit so the console page can show used-vs-quota progress.
     if let Some(ref limit_str) = service.disk_limit {
         labels.insert("yunexal.disk_limit".to_string(), limit_str.clone());
     }
@@ -530,7 +515,6 @@ pub async fn create_server(
     }
 
     config.labels = Some(labels);
-
     config.tty = Some(true);
     config.open_stdin = Some(true);
     config.attach_stdin = Some(true);
@@ -540,16 +524,18 @@ pub async fn create_server(
     let docker_id = match docker::create_container(&state.docker, &container_name, config).await {
         Ok(id) => id,
         Err(e) => {
-            // Rollback created volume directory & isolated network on creation failure.
             let _ = tokio::fs::remove_dir_all(&volume_host_path).await;
             if let Some(ref net) = created_network {
                 let _ = state.docker.remove_network(net).await;
             }
-            err!(format!("Failed to create container: {}", e))
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to create container: {}", e),
+                None,
+            ));
         }
     };
 
-    // Copy image files into the bind-mounted volume (must happen before container starts).
     if let Some(ref target) = mount_target {
         if let Err(e) =
             docker::copy_image_files_to_volume(&docker_id, target, &volume_host_path).await
@@ -558,7 +544,6 @@ pub async fn create_server(
         }
     }
 
-    // Persist initial bandwidth limit if provided.
     let bw_mbit: Option<u32> = form.bandwidth_mbit.trim().parse().ok();
     if let Some(mbit) = bw_mbit {
         let bw_dir = cwd.join("bw");
@@ -567,21 +552,25 @@ pub async fn create_server(
         }
     }
 
-    let db_id = match db::register_server(&state.db, &docker_id, &form.name, owner_id).await {
+    let db_id = match db::register_server(&state.db, &docker_id, &raw_name, owner_id).await {
         Ok(id) => id,
         Err(e) => {
             error!("Failed to register server ownership: {:#}", e);
             docker::cleanup_isolation(&state.docker, &docker_id).await;
             let _ = docker::remove_container(&state.docker, &docker_id).await;
             let _ = tokio::fs::remove_dir_all(&volume_host_path).await;
-            err!(format!("Failed to register server in database: {}", e))
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to register server in database: {}", e),
+                None,
+            ));
         }
     };
 
     if form.max_schedule_runs > 0 {
         let _ = db::update_server_max_schedule_runs(&state.db, db_id, form.max_schedule_runs).await;
     }
-    // ── Disk quota (ext4 + prjquota) ─────────────────────────────────────
+
     if let Some(ref limit_str) = service.disk_limit {
         if let Some(limit_bytes) = docker::parse_disk_limit(limit_str) {
             if docker::ext4_pquota_mount(&volume_host_path).is_some() {
@@ -596,9 +585,100 @@ pub async fn create_server(
             }
         }
     }
-    let actor = auth::session_username(&jar).unwrap_or_default();
-    let _ = db::audit_log(&state.db, &actor, "server.create", &form.name, &format!("#{}", db_id), &ip, &auth::user_agent(&headers)).await;
-    Redirect::to(&format!("/servers/{}/console", db_id)).into_response()
+
+    let actor = auth::session_username(jar).unwrap_or_default();
+    let _ = db::audit_log(&state.db, &actor, "server.create", &raw_name, &format!("#{}", db_id), &ip, &auth::user_agent(headers)).await;
+    Ok((db_id, docker_id))
+}
+
+/// POST /api/servers/create — JSON container creation endpoint for SPA and SDK.
+pub async fn api_create_server(
+    State(state): State<AppState>,
+    jar: PrivateCookieJar,
+    addr: ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(form): Json<CreateServerForm>,
+) -> impl IntoResponse {
+    match create_server_inner(&state, &jar, addr, &headers, form).await {
+        Ok((db_id, docker_id)) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({
+                "ok": true,
+                "id": db_id,
+                "container_id": docker_id,
+            })),
+        )
+            .into_response(),
+        Err((status, msg, fix_cmd)) => (
+            status,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": msg,
+                "fix_cmd": fix_cmd,
+            })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn create_server(
+    State(state): State<AppState>,
+    jar: PrivateCookieJar,
+    addr: ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Extension(CspNonce(nonce)): Extension<CspNonce>,
+    Form(form): Form<CreateServerForm>,
+) -> impl IntoResponse {
+    match create_server_inner(&state, &jar, addr, &headers, form).await {
+        Ok((db_id, docker_id)) => {
+            if auth::wants_json(&headers) {
+                return (
+                    StatusCode::CREATED,
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "id": db_id,
+                        "container_id": docker_id,
+                    })),
+                )
+                    .into_response();
+            }
+            Redirect::to(&format!("/servers/{}/console", db_id)).into_response()
+        }
+        Err((status, msg, fix_cmd)) => {
+            if auth::wants_json(&headers) {
+                return (
+                    status,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": msg,
+                        "fix_cmd": fix_cmd,
+                    })),
+                )
+                    .into_response();
+            }
+            let users: Vec<UserInfo> = db::list_users(&state.db)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|u| UserInfo {
+                    id: u.id,
+                    uid: u.uid,
+                    nickname: u.nickname,
+                    username: u.username,
+                    role: u.role,
+                    created_at: u.created_at,
+                })
+                .collect();
+            render(NewServerTemplate {
+                users,
+                error: Some(msg),
+                fix_cmd,
+                nonce,
+                default_quota_gb: "15".to_string(),
+            })
+            .into_response()
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]

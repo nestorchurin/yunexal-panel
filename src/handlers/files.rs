@@ -465,6 +465,100 @@ pub async fn list_files_api(
     Html(html).into_response()
 }
 
+/// GET /api/servers/{id}/files/read?path=... — JSON file reader for SPA editor & SDK (5 MiB cap).
+pub async fn read_file_json(
+    State(state): State<AppState>,
+    jar: PrivateCookieJar,
+    Path(db_id): Path<i64>,
+    Query(query): Query<FileContentQuery>,
+) -> impl IntoResponse {
+    if !can_read_files(&state, &jar, db_id).await {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"ok": false, "error": "Access denied"})),
+        )
+            .into_response();
+    }
+    let docker_id = match db::get_container_id_by_server_id(&state.db, db_id).await.ok().flatten() {
+        Some(cid) => cid,
+        None => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"ok": false, "error": "Server not found"})),
+            )
+                .into_response();
+        }
+    };
+    let volume_dir = docker::get_volume_dir(&state.docker, &docker_id)
+        .await
+        .unwrap_or_else(|_| docker_id.clone());
+    let volume_path = docker::volume_dir_to_path(&volume_dir);
+    let Some(file_path) = resolve_path(&volume_path, &query.path) else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"ok": false, "error": "Invalid path"})),
+        )
+            .into_response();
+    };
+    let filename = file_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&query.path)
+        .to_string();
+    if !is_editable_file(&filename) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "error": "Binary or archive files cannot be edited as text"})),
+        )
+            .into_response();
+    }
+    const MAX_EDIT_BYTES: u64 = 5 * 1024 * 1024;
+    let meta = match tokio::fs::metadata(&file_path).await {
+        Ok(m) => m,
+        Err(_) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"ok": false, "error": "File not found"})),
+            )
+                .into_response();
+        }
+    };
+    if meta.is_dir() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "error": "Cannot open directory in editor"})),
+        )
+            .into_response();
+    }
+    if meta.len() > MAX_EDIT_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({"ok": false, "error": "File exceeds 5 MiB editor limit"})),
+        )
+            .into_response();
+    }
+    match tokio::fs::read(&file_path).await {
+        Ok(bytes) => {
+            let content = String::from_utf8_lossy(&bytes).into_owned();
+            let can_write = can_write_files(&state, &jar, db_id).await;
+            Json(serde_json::json!({
+                "ok": true,
+                "path": query.path,
+                "filename": filename,
+                "content": content,
+                "size_bytes": bytes.len(),
+                "can_write": can_write,
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"ok": false, "error": format!("Failed to read file: {e}")})),
+        )
+            .into_response(),
+    }
+}
+
 pub async fn edit_file_page(
     State(state): State<AppState>,
     jar: PrivateCookieJar,

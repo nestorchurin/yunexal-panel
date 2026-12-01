@@ -200,8 +200,124 @@ async fn session_context(state: &AppState, jar: &PrivateCookieJar) -> Option<Ses
     Some(SessionContext { user, session_id })
 }
 
+tokio::task_local! {
+    /// Acting user bound for the lifetime of a stateless API-key authenticated request.
+    static API_KEY_ACTOR: db::User;
+}
+
+/// Returns true when the caller prefers a JSON response (SDK, SPA fetch, curl JSON).
+pub fn wants_json(headers: &HeaderMap) -> bool {
+    if let Some(accept) = headers.get("accept").and_then(|v| v.to_str().ok()) {
+        if accept.contains("application/json") {
+            return true;
+        }
+    }
+    if let Some(ct) = headers.get("content-type").and_then(|v| v.to_str().ok()) {
+        if ct.contains("application/json") {
+            return true;
+        }
+    }
+    service_api_key_from_headers(headers).is_some()
+}
+
 async fn session_user(state: &AppState, jar: &PrivateCookieJar) -> Option<db::User> {
-    session_context(state, jar).await.map(|ctx| ctx.user)
+    if let Some(ctx) = session_context(state, jar).await {
+        return Some(ctx.user);
+    }
+    API_KEY_ACTOR.try_with(|u| u.clone()).ok()
+}
+
+/// Returns the full authenticated DB user (cookie session or stateless API-key actor).
+pub async fn current_user(state: &AppState, jar: &PrivateCookieJar) -> Option<db::User> {
+    session_user(state, jar).await
+}
+
+async fn resolve_api_key_actor(
+    state: &AppState,
+    headers: &HeaderMap,
+    remote_ip: Option<IpAddr>,
+) -> Result<Option<db::User>, axum::response::Response> {
+    if service_api_key_from_headers(headers).is_none() {
+        return Ok(None);
+    }
+
+    let ip = remote_ip
+        .map(|addr| extract_client_ip(headers, addr))
+        .unwrap_or_else(|| "unknown".to_string());
+
+    if state.is_login_locked(&ip) {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "Too many failed attempts. Please try again later."
+            })),
+        )
+            .into_response());
+    }
+
+    if !is_service_api_request_authorized(state, headers).await {
+        state.record_failed_login(&ip);
+        let _ = db::audit_log(
+            &state.db,
+            "service",
+            "auth.api_key_denied",
+            "",
+            "invalid_api_key",
+            &ip,
+            &user_agent(headers),
+        )
+        .await;
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"ok": false, "error": "Invalid API key"})),
+        )
+            .into_response());
+    }
+
+    state.clear_login_attempts(&ip);
+
+    let act_as = headers
+        .get("x-act-as")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let user = if let Some(target) = act_as {
+        match db::find_user_by_username_or_uid(&state.db, target).await {
+            Ok(Some(u)) => u,
+            _ => {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({"ok": false, "error": "Acting user not found"})),
+                )
+                    .into_response());
+            }
+        }
+    } else {
+        // Default to the first root user in DB for stateless service API calls.
+        let users = db::list_users(&state.db).await.unwrap_or_default();
+        match users.into_iter().find(|u| u.role == "root") {
+            Some(u) => u,
+            None => {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({"ok": false, "error": "No root user configured for API access"})),
+                )
+                    .into_response());
+            }
+        }
+    };
+
+    if !role_has_read_permission(state, &user.role, "admin.access").await {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"ok": false, "error": "Acting user has no API access"})),
+        )
+            .into_response());
+    }
+
+    Ok(Some(user))
 }
 
 /// Checks if a specific (user_id, session_id) pair is still active (used by long-lived WebSockets).
@@ -241,13 +357,16 @@ fn required_admin_permission_for_path(path: &str, method: &Method) -> &'static s
         return permission_for_admin_tab(base);
     }
 
-    if path == "/servers/new" || path == "/api/quota-check" {
+    if path == "/servers/new" || path == "/api/servers/create" || path == "/api/quota-check" {
         return "servers.create";
     }
     if path.starts_with("/api/image/") {
         return "servers.create";
     }
-    if path == "/api/admin/change-password" {
+    if path == "/api/admin/change-password" || path == "/api/admin/bootstrap" {
+        return "admin.access";
+    }
+    if path == "/api/admin/users" && *method == Method::GET {
         return "admin.access";
     }
     if path == "/api/admin/users" || path.starts_with("/api/admin/users/") {
@@ -416,12 +535,17 @@ pub async fn is_service_api_request_authorized(state: &AppState, headers: &Heade
     !expected.is_empty() && constant_time_eq(provided.as_bytes(), expected.as_bytes())
 }
 
-/// Returns the username stored in the session cookie, if any.
+/// Returns the username stored in the session cookie or stateless API-key actor, if any.
 pub fn session_username(jar: &PrivateCookieJar) -> Option<String> {
-    jar.get(SESSION_COOKIE)
+    if let Some(name) = jar
+        .get(SESSION_COOKIE)
         .and_then(|c| parse_session_cookie_value(c.value()))
         .map(|v| v.username)
         .filter(|v| !v.is_empty())
+    {
+        return Some(name);
+    }
+    API_KEY_ACTOR.try_with(|u| u.username.clone()).ok()
 }
 
 /// Returns the current session id from cookie (if present).
@@ -487,6 +611,7 @@ pub async fn session_has_read_permission(state: &AppState, jar: &PrivateCookieJa
 }
 
 /// Middleware: redirects to /login (or returns 401 JSON for /api/*) if not authenticated.
+/// Supports both encrypted session cookies and stateless SDK `Authorization: Bearer` / `X-API-Key` auth.
 pub async fn require_auth(
     State(state): State<AppState>,
     jar: PrivateCookieJar,
@@ -494,12 +619,19 @@ pub async fn require_auth(
     next: Next,
 ) -> impl IntoResponse {
     let path = request.uri().path().to_string();
-    match session_context(&state, &jar).await {
-        Some(ctx) => {
-            let _ = db::touch_user_session(&state.db, &ctx.session_id).await;
-            next.run(request).await.into_response()
-        }
-        None => unauthenticated_response(jar, &path),
+    if let Some(ctx) = session_context(&state, &jar).await {
+        let _ = db::touch_user_session(&state.db, &ctx.session_id).await;
+        return next.run(request).await.into_response();
+    }
+
+    let remote_ip = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    match resolve_api_key_actor(&state, request.headers(), remote_ip).await {
+        Ok(Some(actor)) => API_KEY_ACTOR.scope(actor, next.run(request)).await.into_response(),
+        Ok(None) => unauthenticated_response(jar, &path),
+        Err(resp) => resp,
     }
 }
 
@@ -570,7 +702,7 @@ pub async fn can_access_server_permission(
 }
 
 /// Middleware for admin routes: enforces `admin.access` AND per-route RBAC (`read` for GET/HEAD,
-/// `write` for POST/PUT/PATCH/DELETE).
+/// `write` for POST/PUT/PATCH/DELETE). Supports both session cookies and stateless SDK API-key auth.
 pub async fn require_admin(
     State(state): State<AppState>,
     jar: PrivateCookieJar,
@@ -579,38 +711,49 @@ pub async fn require_admin(
 ) -> impl IntoResponse {
     let path = request.uri().path().to_string();
     let method = request.method().clone();
-    match session_context(&state, &jar).await {
-        Some(ctx) => {
-            let _ = db::touch_user_session(&state.db, &ctx.session_id).await;
-            let u = ctx.user;
-            if !role_has_read_permission(&state, &u.role, "admin.access").await {
-                return forbidden_response(&path, "/");
-            }
 
-            let req_perm = required_admin_permission_for_path(&path, &method);
-            let is_read_method = matches!(method, Method::GET | Method::HEAD);
+    let (u, via_api_key) = if let Some(ctx) = session_context(&state, &jar).await {
+        let _ = db::touch_user_session(&state.db, &ctx.session_id).await;
+        (ctx.user, false)
+    } else {
+        let remote_ip = request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ci| ci.0.ip());
+        match resolve_api_key_actor(&state, request.headers(), remote_ip).await {
+            Ok(Some(actor)) => (actor, true),
+            Ok(None) => return unauthenticated_response(jar, &path),
+            Err(resp) => return resp,
+        }
+    };
 
-            // Own-password change is allowed for any authenticated admin with admin.access.
-            if path == "/api/admin/change-password" {
-                return next.run(request).await.into_response();
-            }
+    if !role_has_read_permission(&state, &u.role, "admin.access").await {
+        return forbidden_response(&path, "/");
+    }
 
-            if req_perm != "admin.access" {
-                let allowed = if is_read_method {
-                    role_has_read_permission(&state, &u.role, req_perm).await
-                } else {
-                    role_has_permission(&state, &u.role, req_perm).await
-                };
-                if !allowed {
-                    return forbidden_response(&path, "/admin");
-                }
-            } else if !is_read_method && !role_has_permission(&state, &u.role, "admin.access").await {
+    let req_perm = required_admin_permission_for_path(&path, &method);
+    let is_read_method = matches!(method, Method::GET | Method::HEAD);
+
+    // Own-password change is allowed for any authenticated admin with admin.access.
+    if path != "/api/admin/change-password" {
+        if req_perm != "admin.access" {
+            let allowed = if is_read_method {
+                role_has_read_permission(&state, &u.role, req_perm).await
+            } else {
+                role_has_permission(&state, &u.role, req_perm).await
+            };
+            if !allowed {
                 return forbidden_response(&path, "/admin");
             }
-
-            next.run(request).await.into_response()
+        } else if !is_read_method && !role_has_permission(&state, &u.role, "admin.access").await {
+            return forbidden_response(&path, "/admin");
         }
-        None => unauthenticated_response(jar, &path),
+    }
+
+    if via_api_key {
+        API_KEY_ACTOR.scope(u, next.run(request)).await.into_response()
+    } else {
+        next.run(request).await.into_response()
     }
 }
 
