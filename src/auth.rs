@@ -369,6 +369,15 @@ fn required_admin_permission_for_path(path: &str, method: &Method) -> &'static s
     if path == "/api/admin/users" && *method == Method::GET {
         return "admin.access";
     }
+    if path == "/api/admin/nodes" && *method == Method::GET {
+        return "admin.access";
+    }
+    if path == "/api/admin/nodes" || path.starts_with("/api/admin/nodes/") {
+        return "containers.manage";
+    }
+    if path == "/api/admin/blueprints" || path.starts_with("/api/admin/blueprints/") {
+        return "images.manage";
+    }
     if path == "/api/admin/users" || path.starts_with("/api/admin/users/") {
         return "users.manage";
     }

@@ -137,7 +137,7 @@ pub async fn duplicate_docker_image(docker: &Docker, image_ref: &str) -> Result<
     let cid = container.id.clone();
 
     // 2. Commit via docker CLI (most reliable, matches CLI behaviour exactly)
-    let commit_out = tokio::process::Command::new("docker")
+    let commit_out = tokio::process::Command::new(crate::runtime::cli_binary())
         .args(["commit", &cid])
         .output()
         .await

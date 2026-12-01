@@ -67,7 +67,7 @@ pub async fn copy_image_files_to_volume(container_id: &str, src_path: &str, dest
     let src = format!("{}:{}/.", container_id, src_path.trim_end_matches('/'));
     let dest_str = dest.to_string_lossy().to_string();
 
-    let output = tokio::process::Command::new("docker")
+    let output = tokio::process::Command::new(crate::runtime::cli_binary())
         .args(["cp", &src, &dest_str])
         .output()
         .await

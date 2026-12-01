@@ -847,3 +847,158 @@ async fn stateless_sdk_api_key_auth_and_act_as_rbac() {
         .unwrap();
     assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn cluster_nodes_reverse_tunnel_and_blueprints_e2e() {
+    let app = spawn_test_app().await;
+    let _root_id = seed_user(&app.state, "rootuser", "RootPass123!", "root").await;
+    let root_cookie = login_cookie(&app, "rootuser", "RootPass123!").await;
+
+    // 1. Register a Podman node using outbound reverse-tunnel mode.
+    let create_node: serde_json::Value = app
+        .client
+        .post(format!("{}/api/admin/nodes", app.base_url))
+        .header(COOKIE, &root_cookie)
+        .json(&serde_json::json!({
+            "name": "eu-podman-edge",
+            "location": "eu-west",
+            "connection_mode": "tunnel",
+            "engine": "podman",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(create_node["ok"], true);
+    let node_id = create_node["id"].as_i64().unwrap();
+    let node_uid = create_node["uid"].as_str().unwrap().to_string();
+    let node_token = create_node["token"].as_str().unwrap().to_string();
+    assert!(create_node["env_config"].as_str().unwrap().contains("CONTAINER_ENGINE=podman"));
+
+    // 2. Spin up a real `yunexal-node` reverse-tunnel worker connecting back to our test panel.
+    let tmp_dir = std::env::temp_dir().join(format!("ynx_node_test_{node_id}"));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let rt = yunexal_panel::runtime::RuntimeHandle {
+        engine: yunexal_panel::runtime::ContainerEngine::Podman,
+        socket_path: "/run/podman/podman.sock".to_string(),
+        client: yunexal_panel::runtime::dummy_client(),
+        available: false,
+    };
+    let daemon_state = yunexal_panel::node_daemon::make_daemon_state(
+        node_uid.clone(),
+        node_token.clone(),
+        tmp_dir.clone(),
+        rt,
+    )
+    .unwrap();
+    let daemon_router = yunexal_panel::node_daemon::build_node_router(daemon_state.clone());
+
+    let tunnel_task = tokio::spawn(yunexal_panel::node_daemon::run_reverse_tunnel_loop(
+        app.base_url.clone(),
+        daemon_state,
+        daemon_router,
+    ));
+
+    // Wait up to 3s for the outbound WebSocket tunnel to attach.
+    let mut attached = false;
+    for _ in 0..30 {
+        if app.state.node_tunnels.is_connected(node_id) {
+            attached = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(attached, "node reverse tunnel did not attach within 3s");
+
+    // 3. Panel pings the NAT-behind node OVER the active reverse tunnel (`GET /v1/health`).
+    let ping_resp: serde_json::Value = app
+        .client
+        .post(format!("{}/api/admin/nodes/{}/ping", app.base_url, node_id))
+        .header(COOKIE, &root_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ping_resp["ok"], true, "tunnel ping failed: {ping_resp:?}");
+    assert_eq!(ping_resp["health"]["engine"], "podman");
+    assert_eq!(ping_resp["health"]["uid"], node_uid);
+
+    // 4. List nodes verifies status=online and tunnel_connected=true.
+    let list_nodes: serde_json::Value = app
+        .client
+        .get(format!("{}/api/admin/nodes", app.base_url))
+        .header(COOKIE, &root_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_nodes["nodes"][0]["tunnel_connected"], true);
+    assert_eq!(list_nodes["nodes"][0]["engine"], "podman");
+
+    tunnel_task.abort();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 5. Blueprints catalog: 8 builtins seeded + custom create + export YAML + delete.
+    let bps: serde_json::Value = app
+        .client
+        .get(format!("{}/api/blueprints", app.base_url))
+        .header(COOKIE, &root_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bps["ok"], true);
+    assert!(bps["blueprints"].as_array().unwrap().len() >= 8);
+
+    let created_bp: serde_json::Value = app
+        .client
+        .post(format!("{}/api/admin/blueprints", app.base_url))
+        .header(COOKIE, &root_cookie)
+        .json(&serde_json::json!({
+            "name": "Custom Terraria",
+            "category": "game",
+            "engine_compat": "both",
+            "image": "ryshe/terraria:latest",
+            "compose_yaml": "image: ryshe/terraria:latest\nrestart: unless-stopped\n",
+            "default_ports": "7777:7777/tcp",
+            "default_cpu": 1.0,
+            "default_memory_mb": 1024
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created_bp["ok"], true);
+    let bp_id = created_bp["id"].as_i64().unwrap();
+
+    let exported = app
+        .client
+        .get(format!("{}/api/blueprints/{}/export", app.base_url, bp_id))
+        .header(COOKIE, &root_cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(exported.contains("ryshe/terraria:latest"));
+
+    let del_bp = app
+        .client
+        .post(format!("{}/api/admin/blueprints/{}/delete", app.base_url, bp_id))
+        .header(COOKIE, &root_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_bp.status(), StatusCode::OK);
+}

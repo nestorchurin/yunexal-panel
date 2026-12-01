@@ -668,7 +668,7 @@ fn try_direct_extract(volume_path: &StdPath, archive: &StdPath) -> Result<(), St
 fn docker_extract(volume_path: &StdPath, archive: &StdPath) -> Result<(), String> {
     let vol_mount = format!("{}:/mnt:rw", volume_path.display());
     let arc_mount = format!("{}:/restore.tar.gz:ro", archive.display());
-    let out = std::process::Command::new("docker")
+    let out = std::process::Command::new(crate::runtime::cli_binary())
         .args([
             "run",
             "--rm",

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use tracing::{info, warn};
 use axum_extra::extract::cookie::Key;
-use yunexal_panel::{crypto, db, docker, handlers, notifications, password, scheduler, sftp};
+use yunexal_panel::{crypto, db, docker, handlers, notifications, password, runtime, scheduler, sftp};
 use yunexal_panel::state::AppState;
 
 async fn auto_migrate_legacy_labels(pool: &sqlx::Pool<sqlx::Sqlite>, docker_client: &bollard::Docker) {
@@ -117,18 +117,39 @@ async fn main() -> Result<()> {
         }
     }
 
-    // 5. Initialize Docker Client
-    let docker_client = docker::get_docker_client().await.context("Docker client init failed")?;
+    // 5. Initialize Container Engine (Docker or Podman; optional in `panel` control-plane-only mode)
+    let panel_mode = runtime::PanelMode::from_env();
+    let rt = runtime::connect_runtime(panel_mode == runtime::PanelMode::Panel)
+        .await
+        .context("Container engine init failed")?;
+    let docker_client = rt.client.clone();
 
-    let version = docker_client.version().await.context("Failed to ping Docker daemon")?;
-    info!("Connected to Docker: {:?}", version.version.unwrap_or_default());
-
-    // Auto-migrate legacy container labels before the router starts using
-    // managed-only filters.
-    auto_migrate_legacy_labels(&pool, &docker_client).await;
+    if rt.available {
+        if let Ok(version) = docker_client.version().await {
+            info!(
+                "Connected to {} ({}): {:?}",
+                rt.engine.display_name(),
+                rt.socket_path,
+                version.version.unwrap_or_default()
+            );
+        }
+        auto_migrate_legacy_labels(&pool, &docker_client).await;
+    } else {
+        info!(
+            "Running in PANEL_MODE={} without a local container engine; managing remote yunexal-node daemons.",
+            panel_mode.as_str()
+        );
+    }
 
     // 6. Create App State
-    let state = AppState::new(pool.clone(), docker_client.clone(), cookie_key, db_key, listen_addr.clone());
+    let state = AppState::new(
+        pool.clone(),
+        docker_client.clone(),
+        cookie_key,
+        db_key,
+        listen_addr.clone(),
+    )
+    .with_runtime(panel_mode, rt.engine, rt.available);
 
     // Spawn background scheduler
     {

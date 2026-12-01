@@ -303,6 +303,9 @@ pub struct CreateServerForm {
     /// Max schedule run history kept per server.
     #[serde(default)]
     pub max_schedule_runs: i64,
+    /// Optional target cluster node id (None = local container engine).
+    #[serde(default)]
+    pub node_id: Option<i64>,
 }
 
 #[derive(Deserialize)]

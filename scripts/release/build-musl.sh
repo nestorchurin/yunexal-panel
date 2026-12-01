@@ -3,7 +3,7 @@ set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 TARGETS="${TARGETS:-x86_64-unknown-linux-musl}"
-BINS="${BINS:-yunexal-panel yunexal-setup}"
+BINS="${BINS:-yunexal-panel yunexal-node yunexal-setup}"
 
 require_cmd() {
     if ! command -v "$1" >/dev/null 2>&1; then

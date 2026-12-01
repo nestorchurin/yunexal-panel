@@ -6,6 +6,7 @@ pub mod create;
 pub mod dashboard;
 pub mod files;
 pub mod network;
+pub mod nodes;
 pub mod servers;
 pub mod schedules;
 pub mod templates;
@@ -232,6 +233,12 @@ use dashboard::{
 };
 use files::{bulk_delete, copy_file, create_archive, create_new_file, delete_file, download_bulk, download_file, extract_archive, finalize_file_upload, list_files_api, list_files_json, move_file, read_file_json, rename_file, save_file_content, upload_file_chunk, upload_files};
 use network::{api_add_port, api_get_bandwidth, api_remove_port, api_set_bandwidth, api_tag_port, api_toggle_port, api_toggle_port_ufw, api_server_disk};
+use nodes::{
+    api_admin_create_blueprint, api_admin_create_node, api_admin_delete_blueprint,
+    api_admin_delete_node, api_admin_list_nodes, api_admin_node_config, api_admin_ping_node,
+    api_admin_rotate_node_token, api_admin_update_blueprint, api_admin_update_node,
+    api_export_blueprint, api_list_blueprints, api_node_heartbeat, api_node_tunnel_ws,
+};
 use servers::{
     api_server_member_add, api_server_member_remove, api_server_member_set_permission,
     api_server_members_list,
@@ -258,6 +265,8 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/auth/login", post(api_login))
         .route("/api/auth/logout", post(api_logout))
         .route("/api/auth/service-login", post(api_service_login))
+        .route("/api/nodes/heartbeat", post(api_node_heartbeat))
+        .route("/api/nodes/tunnel", get(api_node_tunnel_ws))
         .route("/logout", post(logout))
         .route("/favicon.ico", get(serve_favicon))
         .route("/api/theme/css", get(serve_theme_css));
@@ -269,6 +278,8 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/me", get(api_me))
         .route("/api/servers", get(server_list_fragment))
         .route("/api/dashboard", get(api_dashboard_json))
+        .route("/api/blueprints", get(api_list_blueprints))
+        .route("/api/blueprints/{id}/export", get(api_export_blueprint))
         // Server SPA pages
         .route("/servers/{id}", get(serve_spa_index))
         .route("/servers/{id}/console", get(serve_spa_index))
@@ -372,6 +383,15 @@ pub fn create_router(state: AppState) -> Router {
         .route("/admin/roles/{name}/edit", get(serve_spa_index))
         .route("/admin/servers/{id}/edit", get(serve_spa_index))
         .route("/api/admin/bootstrap", get(api_admin_bootstrap))
+        .route("/api/admin/nodes", get(api_admin_list_nodes).post(api_admin_create_node))
+        .route("/api/admin/nodes/{id}/update", post(api_admin_update_node))
+        .route("/api/admin/nodes/{id}/delete", post(api_admin_delete_node))
+        .route("/api/admin/nodes/{id}/rotate-token", post(api_admin_rotate_node_token))
+        .route("/api/admin/nodes/{id}/config", get(api_admin_node_config))
+        .route("/api/admin/nodes/{id}/ping", post(api_admin_ping_node))
+        .route("/api/admin/blueprints", post(api_admin_create_blueprint))
+        .route("/api/admin/blueprints/{id}/update", post(api_admin_update_blueprint))
+        .route("/api/admin/blueprints/{id}/delete", post(api_admin_delete_blueprint))
         .route("/api/admin/stop-all", post(admin_stop_all))
         .route("/api/admin/change-password", post(admin_change_password))
         .route("/api/admin/users", get(api_admin_users_list).post(api_create_user))

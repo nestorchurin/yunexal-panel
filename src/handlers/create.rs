@@ -214,6 +214,86 @@ async fn create_server_inner(
 
     let mut config = service.to_container_config(image_input.clone());
 
+    // ── Remote cluster node dispatch (when node_id is specified) ─────────────
+    if let Some(target_node_id) = form.node_id.filter(|id| *id > 0) {
+        let Some(node) = db::get_node(&state.db, target_node_id).await.ok().flatten() else {
+            return Err((StatusCode::NOT_FOUND, format!("Target node #{target_node_id} not found"), None));
+        };
+        if node.maintenance_mode {
+            return Err((StatusCode::CONFLICT, format!("Node '{}' is in maintenance mode", node.name), None));
+        }
+
+        let target_image = config.image.clone().unwrap_or_else(|| form.image.trim().to_string());
+        if target_image.is_empty() {
+            return Err((StatusCode::BAD_REQUEST, "Container image is required".to_string(), None));
+        }
+
+        let payload = serde_json::json!({
+            "name": form.name.trim(),
+            "image": target_image,
+            "config": form.config,
+        });
+
+        let rpc = crate::nodes::dispatch_node_request(
+            &state.node_tunnels,
+            &state.db_key,
+            &node,
+            "POST",
+            "/v1/containers",
+            Some(payload),
+        )
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Node dispatch failed: {e}"), None))?;
+
+        if rpc.status >= 300 {
+            return Err((
+                StatusCode::from_u16(rpc.status).unwrap_or(StatusCode::BAD_GATEWAY),
+                format!("Node '{}' rejected deploy: {}", node.name, rpc.body),
+                None,
+            ));
+        }
+
+        let parsed: serde_json::Value = serde_json::from_str(&rpc.body)
+            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Invalid JSON from node: {e}"), None))?;
+        let remote_cid = parsed["container_id"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        if remote_cid.is_empty() {
+            return Err((StatusCode::BAD_GATEWAY, "Node did not return container_id".to_string(), None));
+        }
+
+        let caller_user = auth::current_user(state, jar).await;
+        let owner_id = if form.owner_id > 0 {
+            form.owner_id
+        } else {
+            caller_user.as_ref().map(|u| u.id).unwrap_or(1)
+        };
+        let db_id = db::register_server(&state.db, &remote_cid, form.name.trim(), owner_id)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB register failed: {e}"), None))?;
+        let _ = db::set_server_node_id(&state.db, db_id, Some(node.id)).await;
+
+        let actor = caller_user.map(|u| u.username).unwrap_or_else(|| "admin".to_string());
+        let ip = auth::extract_client_ip(headers, addr.0.ip());
+        let ua = headers
+            .get(axum::http::header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let _ = db::audit_log(
+            &state.db,
+            &actor,
+            "server.create",
+            form.name.trim(),
+            &format!("node={} engine={} cid={}", node.name, node.engine, remote_cid),
+            &ip,
+            ua,
+        )
+        .await;
+
+        return Ok((db_id, remote_cid));
+    }
+
     // ── Port conflict check ──────────────────────────────────────────────────
     if let Some(ref hc) = config.host_config {
         if let Some(ref pb) = hc.port_bindings {
@@ -823,7 +903,7 @@ pub async fn api_build_image_from_dockerfile(
 
     let build_result = tokio::time::timeout(
         std::time::Duration::from_secs(600),
-        tokio::process::Command::new("docker")
+        tokio::process::Command::new(crate::runtime::cli_binary())
             .args(["build", "-t", &image_ref, "-f", "Dockerfile", "."])
             .current_dir(&build_dir)
             .output(),

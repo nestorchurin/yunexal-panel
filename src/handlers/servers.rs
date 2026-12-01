@@ -939,6 +939,58 @@ pub async fn api_set_env_permission(
 
 // ── Action handlers ───────────────────────────────────────────────────────────
 
+async fn try_remote_node_power(
+    state: &AppState,
+    db_id: i64,
+    docker_id: &str,
+    action: &str,
+) -> Option<axum::response::Response> {
+    let node_id = db::get_server_node_id(&state.db, db_id).await?;
+    let node = match db::get_node(&state.db, node_id).await.ok().flatten() {
+        Some(n) => n,
+        None => {
+            return Some(
+                (
+                    axum::http::StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({"ok": false, "error": format!("Assigned node #{node_id} not found")})),
+                )
+                    .into_response(),
+            );
+        }
+    };
+    let path = format!("/v1/containers/{docker_id}/{action}");
+    match crate::nodes::dispatch_node_request(
+        &state.node_tunnels,
+        &state.db_key,
+        &node,
+        "POST",
+        &path,
+        None,
+    )
+    .await
+    {
+        Ok(resp) if resp.status < 300 => {
+            let parsed: serde_json::Value =
+                serde_json::from_str(&resp.body).unwrap_or_else(|_| serde_json::json!({"ok": true, "state": "unknown", "status": "OK"}));
+            Some(Json(parsed).into_response())
+        }
+        Ok(resp) => Some(
+            (
+                axum::http::StatusCode::from_u16(resp.status).unwrap_or(axum::http::StatusCode::BAD_GATEWAY),
+                Json(serde_json::json!({"ok": false, "error": resp.body})),
+            )
+                .into_response(),
+        ),
+        Err(e) => Some(
+            (
+                axum::http::StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({"ok": false, "error": e.to_string()})),
+            )
+                .into_response(),
+        ),
+    }
+}
+
 pub async fn start_server(
     State(state): State<AppState>,
     jar: PrivateCookieJar,
@@ -964,6 +1016,11 @@ pub async fn start_server(
             return e.into_response();
         }
     };
+    if let Some(remote_resp) = try_remote_node_power(&state, db_id, &docker_id, "start").await {
+        let actor = auth::session_username(&jar).unwrap_or_default();
+        let _ = db::audit_log(&state.db, &actor, "server.start", &db_name, &format!("#{} (remote)", db_id), &ip, &auth::user_agent(&headers)).await;
+        return remote_resp;
+    }
     if let Err(e) = docker::start_container(&state.docker, &docker_id).await {
         error!("Failed to start container {}: {}", docker_id, e);
         if json_mode {
@@ -1021,6 +1078,11 @@ pub async fn stop_server(
             return e.into_response();
         }
     };
+    if let Some(remote_resp) = try_remote_node_power(&state, db_id, &docker_id, "stop").await {
+        let actor = auth::session_username(&jar).unwrap_or_default();
+        let _ = db::audit_log(&state.db, &actor, "server.stop", &db_name, &format!("#{} (remote)", db_id), &ip, &auth::user_agent(&headers)).await;
+        return remote_resp;
+    }
     if let Err(e) = docker::stop_container(&state.docker, &docker_id).await {
         error!("Failed to stop container {}: {}", docker_id, e);
         if json_mode {
@@ -1076,6 +1138,11 @@ pub async fn restart_server(
             return e.into_response();
         }
     };
+    if let Some(remote_resp) = try_remote_node_power(&state, db_id, &docker_id, "restart").await {
+        let actor = auth::session_username(&jar).unwrap_or_default();
+        let _ = db::audit_log(&state.db, &actor, "server.restart", &db_name, &format!("#{} (remote)", db_id), &ip, &auth::user_agent(&headers)).await;
+        return remote_resp;
+    }
     let _ = docker::stop_container(&state.docker, &docker_id).await;
     if let Err(e) = docker::start_container(&state.docker, &docker_id).await {
         if json_mode {
@@ -1130,6 +1197,11 @@ pub async fn kill_server(
             return e.into_response();
         }
     };
+    if let Some(remote_resp) = try_remote_node_power(&state, db_id, &docker_id, "kill").await {
+        let actor = auth::session_username(&jar).unwrap_or_default();
+        let _ = db::audit_log(&state.db, &actor, "server.kill", &db_name, &format!("#{} (remote)", db_id), &ip, &auth::user_agent(&headers)).await;
+        return remote_resp;
+    }
     if let Err(e) = docker::kill_container(&state.docker, &docker_id).await {
         if json_mode {
             return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"ok": false, "error": format!("Failed to kill: {}", e)}))).into_response();
@@ -1240,6 +1312,12 @@ pub async fn delete_server(
         .await
         .unwrap_or_else(|_| docker_id.clone());
     // Stop and remove container first, then DB
+    if let Some(remote_resp) = try_remote_node_power(&state, db_id, &docker_id, "delete").await {
+        let _ = db::delete_server_by_container_id(&state.db, &docker_id).await;
+        let actor = auth::session_username(&jar).unwrap_or_default();
+        let _ = db::audit_log(&state.db, &actor, "server.delete", &db_name, &format!("#{} (remote)", db_id), &ip, &auth::user_agent(&headers)).await;
+        return remote_resp;
+    }
     let _ = docker::stop_container(&state.docker, &docker_id).await;
 
     // Delete volume directory
@@ -1249,7 +1327,7 @@ pub async fn delete_server(
     if volume_path.exists() {
         let abs = volume_path.canonicalize().unwrap_or(volume_path.clone());
         let mount_arg = format!("{}:/target", abs.display());
-        let status = tokio::process::Command::new("docker")
+        let status = tokio::process::Command::new(crate::runtime::cli_binary())
             .args(["run", "--rm", "-v", &mount_arg, "alpine", "sh", "-c", "rm -rf /target/*  /target/.[!.]* 2>/dev/null || true"])
             .status().await;
         if let Err(e) = status { error!("Failed to spawn docker cleanup for {}: {}", volume_dir, e); }
@@ -1337,7 +1415,7 @@ pub async fn api_factory_reset(
     if volume_path.exists() {
         let abs = volume_path.canonicalize().unwrap_or(volume_path.clone());
         let mount_arg = format!("{}:/target", abs.display());
-        let status = tokio::process::Command::new("docker")
+        let status = tokio::process::Command::new(crate::runtime::cli_binary())
             .args(["run", "--rm", "-v", &mount_arg, "alpine", "sh", "-c", "rm -rf /target/* /target/.[!.]* 2>/dev/null || true"])
             .status().await;
         if let Err(e) = status { error!("factory_reset cleanup for {}: {}", volume_dir, e); }

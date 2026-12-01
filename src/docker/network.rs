@@ -117,7 +117,7 @@ pub async fn set_bandwidth_limit(docker: &Docker, id: &str, limit_mbit: Option<u
     };
 
     let network_arg = format!("container:{}", full_id);
-    let status = tokio::process::Command::new("docker")
+    let status = tokio::process::Command::new(crate::runtime::cli_binary())
         .args([
             "run",
             "--rm",

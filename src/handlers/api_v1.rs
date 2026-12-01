@@ -434,6 +434,12 @@ pub async fn api_admin_bootstrap(
     } = host_zram_info().await;
 
     let users_count = db::user_count(&state.db).await.unwrap_or(0);
+    let all_nodes = db::list_nodes(&state.db).await.unwrap_or_default();
+    let nodes_total = all_nodes.len();
+    let nodes_online = all_nodes
+        .iter()
+        .filter(|n| n.status == "online" || state.node_tunnels.is_connected(n.id))
+        .count();
     let has_service_api_key = !db::get_service_api_key(&state.db, &state.db_key)
         .await
         .trim()
@@ -472,8 +478,12 @@ pub async fn api_admin_bootstrap(
             "running_containers": running_containers,
             "stopped_containers": stopped_containers,
             "users_count": users_count,
+            "nodes_total": nodes_total,
+            "nodes_online": nodes_online,
         },
         "docker": {
+            "engine": state.runtime_engine.as_str(),
+            "available": state.runtime_available,
             "version": docker_version,
             "api_version": docker_api_version,
             "os": docker_os,
@@ -502,6 +512,8 @@ pub async fn api_admin_bootstrap(
         },
         "panel": {
             "version": env!("CARGO_PKG_VERSION"),
+            "mode": state.panel_mode.as_str(),
+            "engine": state.runtime_engine.as_str(),
             "listen_addr": state.listen_addr,
             "memory_mb": panel_memory_mb,
             "name": panel_name,
@@ -759,6 +771,20 @@ pub async fn api_openapi_spec() -> impl IntoResponse {
         ("/api/admin/theme/favicon", "post", "Upload custom favicon", false),
         ("/api/admin/updates/check", "get", "Check GitHub releases for updates", false),
         ("/api/admin/updates/apply", "post", "Download, SHA-256 verify, and apply release binary (root only)", false),
+        ("/api/nodes/heartbeat", "post", "Receive telemetry heartbeat from a yunexal-node daemon", true),
+        ("/api/nodes/tunnel", "get", "WebSocket outbound reverse-tunnel endpoint for NAT-behind yunexal-node daemons", true),
+        ("/api/admin/nodes", "get", "List cluster nodes (Docker & Podman, direct & reverse-tunnel)", false),
+        ("/api/admin/nodes", "post", "Register a new cluster node and generate deployment token/config", false),
+        ("/api/admin/nodes/{id}/update", "post", "Update cluster node metadata or maintenance mode", false),
+        ("/api/admin/nodes/{id}/delete", "post", "Remove an empty cluster node", false),
+        ("/api/admin/nodes/{id}/rotate-token", "post", "Rotate node bearer authentication token", false),
+        ("/api/admin/nodes/{id}/config", "get", "Fetch ready-to-deploy yunexal-node .env configuration", false),
+        ("/api/admin/nodes/{id}/ping", "post", "Probe node /v1/health via direct HTTP or active reverse tunnel", false),
+        ("/api/blueprints", "get", "List built-in and custom container blueprints (Docker & Podman)", false),
+        ("/api/blueprints/{id}/export", "get", "Export a blueprint as YAML", false),
+        ("/api/admin/blueprints", "post", "Create a custom container blueprint", false),
+        ("/api/admin/blueprints/{id}/update", "post", "Update a container blueprint", false),
+        ("/api/admin/blueprints/{id}/delete", "post", "Delete a container blueprint", false),
     ];
 
     let mut paths = serde_json::Map::new();

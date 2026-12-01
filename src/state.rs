@@ -5,6 +5,8 @@ use std::sync::Arc;
 use std::time::Instant;
 use axum::extract::FromRef;
 use axum_extra::extract::cookie::Key;
+use crate::nodes::NodeTunnelRegistry;
+use crate::runtime::{ContainerEngine, PanelMode};
 
 /// Per-IP login attempt tracker: (failed_count, last_attempt_time).
 pub type LoginAttempts = Arc<DashMap<String, (u32, Instant)>>;
@@ -31,6 +33,14 @@ pub struct AppState {
     pub listen_addr: String,
     /// Per-IP failed-login counter for brute-force protection.
     pub login_attempts: LoginAttempts,
+    /// Active outbound WebSocket reverse tunnels from remote `yunexal-node` daemons.
+    pub node_tunnels: NodeTunnelRegistry,
+    /// Panel operating mode (`lite` | `panel` | `hybrid`).
+    pub panel_mode: PanelMode,
+    /// Active local container runtime engine (`docker` | `podman`).
+    pub runtime_engine: ContainerEngine,
+    /// Whether the local container engine socket is reachable.
+    pub runtime_available: bool,
 }
 
 impl AppState {
@@ -49,7 +59,23 @@ impl AppState {
             db_key,
             listen_addr,
             login_attempts: Arc::new(DashMap::new()),
+            node_tunnels: NodeTunnelRegistry::new(),
+            panel_mode: PanelMode::Lite,
+            runtime_engine: ContainerEngine::Docker,
+            runtime_available: true,
         }
+    }
+
+    pub fn with_runtime(
+        mut self,
+        panel_mode: PanelMode,
+        runtime_engine: ContainerEngine,
+        runtime_available: bool,
+    ) -> Self {
+        self.panel_mode = panel_mode;
+        self.runtime_engine = runtime_engine;
+        self.runtime_available = runtime_available;
+        self
     }
 
     /// Evicts expired IP lockout entries so the map cannot grow without bound.

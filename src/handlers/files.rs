@@ -96,7 +96,7 @@ async fn install_uploaded_file(
         let r = strip_vol_prefix(volume_path, &file_path);
         if r.is_empty() { fname.to_string() } else { r }
     };
-    let out = tokio::process::Command::new("docker")
+    let out = tokio::process::Command::new(crate::runtime::cli_binary())
         .args(["run", "--rm",
             "-v", &mount_tmp,
             "-v", &mount_vol,
@@ -691,7 +691,7 @@ pub async fn save_file_content(
     // This is the same pattern used for bandwidth limiting.
     let mount_arg = format!("{}:/mnt:rw", volume_path.display());
     let sh_cmd = format!("cat > '/mnt/{}'", rel_path.replace('\'', "'\\''"));
-    let mut child = match tokio::process::Command::new("docker")
+    let mut child = match tokio::process::Command::new(crate::runtime::cli_binary())
         .args(["run", "--rm", "-i", "-v", &mount_arg, "alpine", "sh", "-c", &sh_cmd])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
@@ -832,7 +832,7 @@ fn is_safe_entry_name(name: &str) -> bool {
 /// Returns Ok(()) on success, Err(message) on failure.
 async fn docker_volume_cmd(volume_path: &std::path::Path, cmd: &str) -> Result<(), String> {
     let mount_arg = format!("{}:/mnt:rw", volume_path.display());
-    let out = tokio::process::Command::new("docker")
+    let out = tokio::process::Command::new(crate::runtime::cli_binary())
         .args(["run", "--rm", "-v", &mount_arg, "alpine", "sh", "-c", cmd])
         .output()
         .await
@@ -2080,7 +2080,7 @@ pub async fn download_bulk(
     let sh_cmd = format!("{} && tar czf - -- {}", cd_part, targets);
 
     let mount_arg = format!("{}:/mnt:ro", volume_path.display());
-    let mut child = match tokio::process::Command::new("docker")
+    let mut child = match tokio::process::Command::new(crate::runtime::cli_binary())
         .args(["run", "--rm", "-v", &mount_arg, "alpine", "sh", "-c", &sh_cmd])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())

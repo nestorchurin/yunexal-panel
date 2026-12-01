@@ -131,7 +131,7 @@ pub async fn update_container_resources(id: &str, cpu: f64, memory_mb: i64) -> R
     } else {
         vec!["update", "--cpus", &cpu_str, "--memory", "0", "--memory-swap", "0", id]
     };
-    let output = tokio::process::Command::new("docker")
+    let output = tokio::process::Command::new(crate::runtime::cli_binary())
         .args(&args)
         .output()
         .await
@@ -139,7 +139,7 @@ pub async fn update_container_resources(id: &str, cpu: f64, memory_mb: i64) -> R
     if !output.status.success() {
         // Retry without --memory-swap on kernels where swap accounting is disabled
         if memory_mb <= 0 {
-            let fallback = tokio::process::Command::new("docker")
+            let fallback = tokio::process::Command::new(crate::runtime::cli_binary())
                 .args(["update", "--cpus", &cpu_str, "--memory", "0", id])
                 .output()
                 .await

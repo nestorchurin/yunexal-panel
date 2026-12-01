@@ -6,6 +6,7 @@ mod servers;
 mod ports;
 mod images;
 mod settings;
+mod nodes;
 pub mod schedules;
 
 pub use audit::*;
@@ -16,6 +17,7 @@ pub use servers::*;
 pub use ports::*;
 pub use images::*;
 pub use settings::*;
+pub use nodes::*;
 
 use anyhow::{Context, Result};
 use sqlx::{sqlite::SqliteConnectOptions, FromRow, Pool, Sqlite, SqlitePool};
@@ -412,6 +414,8 @@ pub async fn init_db_with_url(db_url: &str) -> Result<Pool<Sqlite>> {
     .execute(&pool)
     .await
     .context("Failed to create schedule_runs table")?;
+
+    nodes::init_nodes_and_blueprints_schema(&pool).await?;
 
     Ok(pool)
 }
