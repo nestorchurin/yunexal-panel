@@ -325,8 +325,12 @@ export interface AdminBootstrapResponse {
     running_containers: number;
     stopped_containers: number;
     users_count: number;
+    nodes_total?: number;
+    nodes_online?: number;
   };
   docker: {
+    engine?: "docker" | "podman";
+    available?: boolean;
     version: string;
     api_version: string;
     os: string;
@@ -355,6 +359,8 @@ export interface AdminBootstrapResponse {
   };
   panel: {
     version: string;
+    mode?: "lite" | "panel" | "hybrid";
+    engine?: "docker" | "podman";
     listen_addr: string;
     memory_mb: string;
     name: string;
@@ -468,6 +474,91 @@ export interface CreateServerInput {
   owner_id?: number;
   container_storage_path?: string;
   max_schedule_runs?: number;
+  node_id?: number;
+}
+
+export type ContainerEngine = "docker" | "podman" | "auto";
+export type NodeConnectionMode = "direct" | "tunnel" | "local";
+
+export interface ClusterNode {
+  id: number;
+  uid: string;
+  name: string;
+  location: string;
+  fqdn: string;
+  scheme: "http" | "https";
+  daemon_port: number;
+  sftp_port: number;
+  connection_mode: NodeConnectionMode;
+  engine: ContainerEngine;
+  memory_mb: number;
+  disk_mb: number;
+  cpu_cores: number;
+  maintenance_mode: boolean;
+  status: string;
+  tunnel_connected: boolean;
+  servers_count: number;
+  last_heartbeat_at: string | null;
+  agent_version: string;
+  runtime_version: string;
+  os_info: string;
+  storage_fs: string;
+  created_at: string;
+}
+
+export interface NodesListResponse {
+  ok: boolean;
+  panel_mode: "lite" | "panel" | "hybrid";
+  local_engine: "docker" | "podman";
+  local_available: boolean;
+  nodes: ClusterNode[];
+}
+
+export interface CreateNodeInput {
+  name: string;
+  location?: string;
+  fqdn?: string;
+  scheme?: "http" | "https";
+  daemon_port?: number;
+  sftp_port?: number;
+  connection_mode?: NodeConnectionMode;
+  engine?: ContainerEngine;
+  memory_mb?: number;
+  disk_mb?: number;
+  cpu_cores?: number;
+}
+
+export interface BlueprintItem {
+  id: number;
+  slug: string;
+  name: string;
+  category: string;
+  description: string;
+  engine_compat: "both" | "docker" | "podman";
+  image: string;
+  compose_yaml: string;
+  default_ports: string;
+  default_env: string;
+  default_cpu: number;
+  default_memory_mb: number;
+  default_disk_limit: string;
+  is_builtin: boolean;
+  created_at: string;
+}
+
+export interface CreateBlueprintInput {
+  slug?: string;
+  name: string;
+  category?: string;
+  description?: string;
+  engine_compat?: "both" | "docker" | "podman";
+  image: string;
+  compose_yaml: string;
+  default_ports?: string;
+  default_env?: string;
+  default_cpu?: number;
+  default_memory_mb?: number;
+  default_disk_limit?: string;
 }
 
 export interface EditServerInput {

@@ -6,9 +6,11 @@ import { DashboardPage } from "./pages/DashboardPage";
 import { LoginPage } from "./pages/LoginPage";
 import { NewServerPage } from "./pages/NewServerPage";
 import { AdminAuditPage } from "./pages/admin/AdminAuditPage";
+import { AdminBlueprintsPage } from "./pages/admin/AdminBlueprintsPage";
 import { AdminContainersPage } from "./pages/admin/AdminContainersPage";
 import { AdminImagesPage } from "./pages/admin/AdminImagesPage";
 import { AdminLayout } from "./pages/admin/AdminLayout";
+import { AdminNodesPage } from "./pages/admin/AdminNodesPage";
 import { AdminNotificationsPage } from "./pages/admin/AdminNotificationsPage";
 import { AdminOverviewPage } from "./pages/admin/AdminOverviewPage";
 import { AdminRolesPage } from "./pages/admin/AdminRolesPage";
@@ -107,7 +109,9 @@ export function App() {
               }
             >
               <Route index element={<AdminOverviewPage />} />
+              <Route path="nodes" element={<AdminNodesPage />} />
               <Route path="containers" element={<AdminContainersPage />} />
+              <Route path="blueprints" element={<AdminBlueprintsPage />} />
               <Route path="servers/:id/edit" element={<AdminServerEditPage />} />
               <Route path="images" element={<AdminImagesPage />} />
               <Route path="users" element={<AdminUsersPage />} />

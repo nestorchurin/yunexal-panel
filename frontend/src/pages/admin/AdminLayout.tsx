@@ -3,10 +3,12 @@ import { NavLink, Outlet, useLocation } from "react-router-dom";
 import {
   Activity,
   Bell,
+  BookTemplate,
   Box,
   Layers,
   Palette,
   ScrollText,
+  Server,
   Settings,
   ShieldCheck,
   Users,
@@ -31,7 +33,9 @@ export function useAdmin() {
 
 const ADMIN_SECTION_LABELS: Record<string, string> = {
   "": "Overview",
+  nodes: "Cluster Nodes",
   containers: "Containers",
+  blueprints: "Blueprints",
   images: "Images",
   users: "Users",
   roles: "Roles",
@@ -67,7 +71,9 @@ export function AdminLayout() {
 
   const navItems: Array<{ to: string; end?: boolean; label: string; icon: React.ReactNode; perm: string }> = [
     { to: "/admin", end: true, label: "Overview", icon: <Activity />, perm: "tab.overview" },
+    { to: "/admin/nodes", label: "Nodes", icon: <Server />, perm: "tab.containers" },
     { to: "/admin/containers", label: "Containers", icon: <Box />, perm: "tab.containers" },
+    { to: "/admin/blueprints", label: "Blueprints", icon: <BookTemplate />, perm: "tab.images" },
     { to: "/admin/images", label: "Images", icon: <Layers />, perm: "tab.images" },
     { to: "/admin/users", label: "Users", icon: <Users />, perm: "tab.users" },
     { to: "/admin/roles", label: "Roles", icon: <ShieldCheck />, perm: "tab.roles" },

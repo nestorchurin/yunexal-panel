@@ -1,7 +1,13 @@
 import React, { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { AlertTriangle, Download, Hammer, Plus, Trash2 } from "lucide-react";
-import type { AdminUserRecord, QuotaCheckResponse, StorageMountsResponse } from "@sdk";
+import type {
+  AdminUserRecord,
+  BlueprintItem,
+  ClusterNode,
+  QuotaCheckResponse,
+  StorageMountsResponse,
+} from "@sdk";
 import { Shell } from "../components/Shell";
 import { useToast } from "../components/Toast";
 import { CodeEditor, Modal } from "../components/ui";
@@ -69,6 +75,7 @@ export function NewServerPage() {
   const [restart, setRestart] = useState("unless-stopped");
   const [maxScheduleRuns, setMaxScheduleRuns] = useState("100");
   const [ownerId, setOwnerId] = useState<string>("");
+  const [nodeId, setNodeId] = useState<string>("");
   const [storagePath, setStoragePath] = useState("");
   const [ports, setPorts] = useState<PortRow[]>([]);
   const [envs, setEnvs] = useState<EnvRow[]>([]);
@@ -77,6 +84,8 @@ export function NewServerPage() {
 
   const [localImages, setLocalImages] = useState<string[]>([]);
   const [users, setUsers] = useState<AdminUserRecord[]>([]);
+  const [nodes, setNodes] = useState<ClusterNode[]>([]);
+  const [blueprints, setBlueprints] = useState<BlueprintItem[]>([]);
   const [mounts, setMounts] = useState<StorageMountsResponse | null>(null);
   const [quota, setQuota] = useState<QuotaCheckResponse | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -96,10 +105,18 @@ export function NewServerPage() {
       .quotaCheck()
       .then(setQuota)
       .catch(() => {});
+    api.blueprints
+      .list()
+      .then((r) => setBlueprints(r.blueprints))
+      .catch(() => {});
     if (session?.user.is_admin) {
       api.admin
         .listUsers()
         .then((r) => setUsers(r.users))
+        .catch(() => {});
+      api.nodes
+        .list()
+        .then((r) => setNodes(r.nodes))
         .catch(() => {});
       api.admin
         .storageMounts(false)
@@ -192,6 +209,7 @@ export function NewServerPage() {
         config: activeYaml,
         bandwidth_mbit: bandwidth.trim() || undefined,
         owner_id: ownerId ? Number(ownerId) : undefined,
+        node_id: nodeId ? Number(nodeId) : undefined,
         container_storage_path: storagePath.trim() || undefined,
         max_schedule_runs: Number(maxScheduleRuns) || 100,
       });
@@ -233,9 +251,70 @@ export function NewServerPage() {
       <form onSubmit={(ev) => void deploy(ev)} className="cp-col" style={{ gap: 14 }}>
         <div className="cp-panel">
           <div className="cp-panel-hd">
-            <span className="cp-panel-title">Identity & Image</span>
+            <span className="cp-panel-title">Identity, Target Node &amp; Image</span>
+            {blueprints.length > 0 && (
+              <select
+                className="cp-select"
+                style={{ width: 250, height: 26, padding: "2px 8px", fontSize: 12 }}
+                defaultValue=""
+                onChange={(ev) => {
+                  const bp = blueprints.find((b) => String(b.id) === ev.target.value);
+                  if (!bp) return;
+                  setImage(bp.image);
+                  setCpus(String(bp.default_cpu || 1));
+                  setMemMb(String(bp.default_memory_mb || 512));
+                  setDiskLimit(bp.default_disk_limit || "");
+                  const parsedPorts: PortRow[] = bp.default_ports
+                    .split("\n")
+                    .map((l) => l.trim())
+                    .filter(Boolean)
+                    .map((spec) => {
+                      const [mapPart, protoPart] = spec.split("/");
+                      const [host, container] = mapPart.split(":");
+                      const proto: PortRow["proto"] =
+                        protoPart === "udp" || protoPart === "tcp+udp" ? protoPart : "tcp";
+                      return { host: host || "", container: container || host || "", proto };
+                    });
+                  setPorts(parsedPorts);
+                  const parsedEnv: EnvRow[] = bp.default_env
+                    .split("\n")
+                    .map((l) => l.trim())
+                    .filter((l) => l && l.includes("="))
+                    .map((l) => {
+                      const idx = l.indexOf("=");
+                      return { key: l.slice(0, idx), value: l.slice(idx + 1) };
+                    });
+                  setEnvs(parsedEnv);
+                  toast.push(`Applied blueprint: ${bp.name}`, "ok");
+                }}
+              >
+                <option value="">Apply blueprint preset...</option>
+                {blueprints.map((bp) => (
+                  <option key={bp.id} value={bp.id}>
+                    [{bp.category}] {bp.name}
+                  </option>
+                ))}
+              </select>
+            )}
           </div>
           <div className="cp-panel-bd cp-grid-2">
+            {nodes.length > 0 && (
+              <div className="cp-field">
+                <label className="cp-label">Target Node</label>
+                <select
+                  className="cp-select mono"
+                  value={nodeId}
+                  onChange={(ev) => setNodeId(ev.target.value)}
+                >
+                  <option value="">Local engine (this host)</option>
+                  {nodes.map((n) => (
+                    <option key={n.id} value={n.id} disabled={n.maintenance_mode}>
+                      {n.name} [{n.engine} · {n.connection_mode}] ({n.status})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
             <div className="cp-field">
               <label className="cp-label">Server name</label>
               <input

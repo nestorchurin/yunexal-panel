@@ -7,7 +7,10 @@ import type {
   AuditListResponse,
   BackupsListResponse,
   BatchStatItem,
+  BlueprintItem,
   ConsoleStatsFrame,
+  CreateBlueprintInput,
+  CreateNodeInput,
   CreateServerInput,
   DashboardResponse,
   DeviceSession,
@@ -16,6 +19,7 @@ import type {
   FileEntry,
   FileReadResponse,
   MeResponse,
+  NodesListResponse,
   PanelMeta,
   PolicyMode,
   QuotaCheckResponse,
@@ -826,5 +830,54 @@ export class YunexalClient {
         "/api/admin/updates/apply",
         { json: { download_url: downloadUrl, checksum_url: checksumUrl || undefined } }
       ),
+  };
+
+  // ── Cluster Nodes (yunexal-node / Docker & Podman) ──────────────────────────
+
+  readonly nodes = {
+    list: () => this.request<NodesListResponse>("GET", "/api/admin/nodes"),
+    create: (input: CreateNodeInput) =>
+      this.request<{ ok: boolean; id: number; uid: string; token: string; env_config: string }>(
+        "POST",
+        "/api/admin/nodes",
+        { json: input }
+      ),
+    update: (id: number, input: Partial<CreateNodeInput> & { name: string; maintenance_mode?: boolean }) =>
+      this.request<{ ok: boolean }>("POST", `/api/admin/nodes/${id}/update`, { json: input }),
+    delete: (id: number) =>
+      this.request<{ ok: boolean }>("POST", `/api/admin/nodes/${id}/delete`),
+    rotateToken: (id: number) =>
+      this.request<{ ok: boolean; token: string; env_config: string }>(
+        "POST",
+        `/api/admin/nodes/${id}/rotate-token`
+      ),
+    config: (id: number) =>
+      this.request<{
+        ok: boolean;
+        uid: string;
+        connection_mode: string;
+        engine: string;
+        env_config: string;
+      }>("GET", `/api/admin/nodes/${id}/config`),
+    ping: (id: number) =>
+      this.request<{ ok: boolean; health?: Record<string, unknown>; error?: string }>(
+        "POST",
+        `/api/admin/nodes/${id}/ping`
+      ),
+  };
+
+  // ── Blueprints Catalog ──────────────────────────────────────────────────────
+
+  readonly blueprints = {
+    list: () => this.request<{ ok: boolean; blueprints: BlueprintItem[] }>("GET", "/api/blueprints"),
+    create: (input: CreateBlueprintInput) =>
+      this.request<{ ok: boolean; id: number; slug: string }>("POST", "/api/admin/blueprints", {
+        json: input,
+      }),
+    update: (id: number, input: CreateBlueprintInput) =>
+      this.request<{ ok: boolean }>("POST", `/api/admin/blueprints/${id}/update`, { json: input }),
+    delete: (id: number) =>
+      this.request<{ ok: boolean }>("POST", `/api/admin/blueprints/${id}/delete`),
+    exportUrl: (id: number) => this.url(`/api/blueprints/${id}/export`),
   };
 }

@@ -83,6 +83,15 @@ export function AdminOverviewPage() {
           </span>
         </div>
         <div className="cp-metric">
+          <span className="cp-metric-label">Cluster Nodes</span>
+          <span className="cp-metric-value">
+            {data.summary.nodes_online ?? 0} / {data.summary.nodes_total ?? 0}
+          </span>
+          <span className="cp-metric-sub">
+            mode: {data.panel.mode ?? "lite"} · {data.docker.engine ?? "docker"}
+          </span>
+        </div>
+        <div className="cp-metric">
           <span className="cp-metric-label">Panel Process</span>
           <span className="cp-metric-value">{data.panel.memory_mb}</span>
           <span className="cp-metric-sub">
@@ -131,7 +140,7 @@ export function AdminOverviewPage() {
           <div className="cp-panel-hd">
             <span className="cp-panel-title">
               <Server size={14} />
-              <span>Docker Engine</span>
+              <span>Container Engine ({data.docker.engine === "podman" ? "Podman" : "Docker"})</span>
             </span>
           </div>
           <div className="cp-table-wrap">

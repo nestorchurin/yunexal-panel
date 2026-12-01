@@ -48,7 +48,9 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
     if (session?.user.is_admin) {
       const adminItems: Array<[string, string, string]> = [
         ["overview", "Admin: Overview", "/admin"],
+        ["nodes", "Admin: Cluster Nodes", "/admin/nodes"],
         ["containers", "Admin: Containers", "/admin/containers"],
+        ["blueprints", "Admin: Blueprints", "/admin/blueprints"],
         ["images", "Admin: Images", "/admin/images"],
         ["users", "Admin: Users", "/admin/users"],
         ["roles", "Admin: Roles", "/admin/roles"],
