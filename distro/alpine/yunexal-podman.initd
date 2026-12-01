@@ -1,0 +1,23 @@
+#!/sbin/openrc-run
+
+name="yunexal-podman"
+description="Rootful Podman API socket service for Yunexal OS"
+
+PODMAN_SOCKET="${PODMAN_SOCKET:-/run/podman/podman.sock}"
+command="/usr/bin/podman"
+command_args="system service --time=0 unix://${PODMAN_SOCKET}"
+pidfile="/run/${RC_SVCNAME}.pid"
+command_background="yes"
+output_log="/var/log/yunexal-podman.log"
+error_log="/var/log/yunexal-podman.log"
+
+depend() {
+    need net localmount cgroups
+    before yunexal-panel yunexal-node
+}
+
+start_pre() {
+    checkpath -d -m 0755 /run/podman
+    checkpath -f -m 0640 /var/log/yunexal-podman.log
+    rm -f "${PODMAN_SOCKET}"
+}

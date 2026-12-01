@@ -20,12 +20,18 @@ echo "==> Packaging Alpine + OpenRC bundle"
 rm -rf "${STAGE_DIR}"
 mkdir -p "${STAGE_DIR}"
 cp "${ROOT_DIR}/target/${TARGET}/release/yunexal-panel" "${STAGE_DIR}/yunexal-panel"
+cp "${ROOT_DIR}/target/${TARGET}/release/yunexal-node" "${STAGE_DIR}/yunexal-node"
 cp "${ROOT_DIR}/target/${TARGET}/release/yunexal-setup" "${STAGE_DIR}/yunexal-setup"
 cp "${ROOT_DIR}/distro/alpine/yunexal-panel.initd" "${STAGE_DIR}/yunexal-panel.initd"
+cp "${ROOT_DIR}/distro/alpine/yunexal-node.initd" "${STAGE_DIR}/yunexal-node.initd"
+cp "${ROOT_DIR}/distro/alpine/yunexal-podman.initd" "${STAGE_DIR}/yunexal-podman.initd"
+cp "${ROOT_DIR}/distro/alpine/yunexal-ctl" "${STAGE_DIR}/yunexal-ctl"
 cp "${ROOT_DIR}/distro/alpine/nginx-yunexal.conf" "${STAGE_DIR}/nginx-yunexal.conf"
 cp "${ROOT_DIR}/distro/alpine/install-alpine.sh" "${STAGE_DIR}/install-alpine.sh"
-chmod +x "${STAGE_DIR}/yunexal-panel" "${STAGE_DIR}/yunexal-setup" \
-         "${STAGE_DIR}/yunexal-panel.initd" "${STAGE_DIR}/install-alpine.sh"
+chmod +x "${STAGE_DIR}/yunexal-panel" "${STAGE_DIR}/yunexal-node" "${STAGE_DIR}/yunexal-setup" \
+         "${STAGE_DIR}/yunexal-panel.initd" "${STAGE_DIR}/yunexal-node.initd" \
+         "${STAGE_DIR}/yunexal-podman.initd" "${STAGE_DIR}/yunexal-ctl" \
+         "${STAGE_DIR}/install-alpine.sh"
 
 tar -C "${OUT_DIR}" -czf "${ARCHIVE}" "$(basename "${STAGE_DIR}")"
 (cd "${OUT_DIR}" && sha256sum "$(basename "${ARCHIVE}")" > SHA256SUMS.txt)

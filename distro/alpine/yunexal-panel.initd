@@ -15,8 +15,8 @@ output_log="${YUNEXAL_LOG}"
 error_log="${YUNEXAL_LOG}"
 
 depend() {
-    need net localmount docker
-    after firewall
+    need net localmount
+    after docker yunexal-podman firewall
 }
 
 start_pre() {

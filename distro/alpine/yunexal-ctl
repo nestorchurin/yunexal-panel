@@ -1,0 +1,60 @@
+#!/bin/sh
+set -eu
+
+YUNEXAL_HOME="${YUNEXAL_HOME:-/opt/yunexal-panel}"
+CMD="${1:-status}"
+
+show_status() {
+    echo "=== Yunexal OS Control ==="
+    [ -f /etc/os-release ] && grep '^PRETTY_NAME=' /etc/os-release | cut -d= -f2- | tr -d '"'
+    echo ""
+    for svc in docker yunexal-podman nginx yunexal-panel yunexal-node sshd; do
+        if [ -x "/etc/init.d/$svc" ]; then
+            printf "  %-16s " "$svc"
+            rc-service "$svc" status 2>/dev/null | tr '\n' ' '
+            echo ""
+        fi
+    done
+    echo ""
+    if [ -S /var/run/docker.sock ]; then
+        echo "  Runtime socket : /var/run/docker.sock (Docker)"
+    fi
+    if [ -S /run/podman/podman.sock ]; then
+        echo "  Runtime socket : /run/podman/podman.sock (Podman)"
+    fi
+}
+
+case "$CMD" in
+    status)
+        show_status
+        ;;
+    restart)
+        for svc in yunexal-podman docker yunexal-panel yunexal-node nginx; do
+            if [ -x "/etc/init.d/$svc" ] && rc-service "$svc" status >/dev/null 2>&1; then
+                rc-service "$svc" restart
+            fi
+        done
+        ;;
+    logs)
+        TARGET="${2:-panel}"
+        case "$TARGET" in
+            panel) tail -n 80 -f /var/log/yunexal-panel.log ;;
+            node)  tail -n 80 -f /var/log/yunexal-node.log ;;
+            podman) tail -n 80 -f /var/log/yunexal-podman.log ;;
+            *) echo "Usage: yunexal-ctl logs [panel|node|podman]" >&2; exit 1 ;;
+        esac
+        ;;
+    engine)
+        if [ -S /run/podman/podman.sock ] && command -v podman >/dev/null 2>&1; then
+            podman info
+        elif command -v docker >/dev/null 2>&1; then
+            docker info
+        else
+            echo "No local container runtime installed (Panel-only host)."
+        fi
+        ;;
+    *)
+        echo "Usage: yunexal-ctl {status|restart|logs [panel|node|podman]|engine}" >&2
+        exit 1
+        ;;
+esac

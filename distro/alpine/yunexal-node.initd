@@ -1,0 +1,36 @@
+#!/sbin/openrc-run
+
+name="yunexal-node"
+description="Yunexal Node container daemon (Docker & Podman)"
+
+YUNEXAL_HOME="${YUNEXAL_HOME:-/opt/yunexal-panel}"
+YUNEXAL_NODE_ENV="${YUNEXAL_NODE_ENV:-${YUNEXAL_HOME}/node.env}"
+YUNEXAL_NODE_LOG="${YUNEXAL_NODE_LOG:-/var/log/yunexal-node.log}"
+
+command="${YUNEXAL_HOME}/yunexal-node"
+directory="${YUNEXAL_HOME}"
+pidfile="/run/${RC_SVCNAME}.pid"
+command_background="yes"
+output_log="${YUNEXAL_NODE_LOG}"
+error_log="${YUNEXAL_NODE_LOG}"
+
+depend() {
+    need net localmount
+    after docker yunexal-podman firewall
+}
+
+start_pre() {
+    if [ ! -x "${command}" ]; then
+        eerror "Binary not found or not executable: ${command}"
+        return 1
+    fi
+    if [ ! -f "${YUNEXAL_NODE_ENV}" ]; then
+        eerror "Node environment file missing: ${YUNEXAL_NODE_ENV}"
+        return 1
+    fi
+    checkpath -f -m 0640 "${YUNEXAL_NODE_LOG}"
+    set -a
+    # shellcheck disable=SC1090
+    . "${YUNEXAL_NODE_ENV}"
+    set +a
+}

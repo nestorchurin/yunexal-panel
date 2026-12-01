@@ -161,6 +161,12 @@ Built with **Rust + Axum**, **SQLite**, **Bollard** (Docker SDK), and an embedde
 - Official zero-dependency TypeScript SDK in [`sdk/ts/`](sdk/ts/README.md) (`@yunexal/panel-sdk`) covering HTTP endpoints, chunked uploads, and WebSocket console/telemetry streams
 - Legacy cookie-exchange endpoint `POST /api/auth/service-login` remains supported
 
+### Yunexal 2.0 Cluster & Runtime Features
+- **Distributed Panel + Node (`yunexal-node`)**: manage local containers (`PANEL_MODE=lite`), run a pure control plane without a local engine (`PANEL_MODE=panel`), or run multi-node clusters (`direct` HTTP/WS `:8443` or NAT-friendly outbound WebSocket `reverse-tunnel`)
+- **Docker + Podman Support**: run Docker (`/var/run/docker.sock`) or rootful Podman (`/run/podman/podman.sock`) per node in the same mixed cluster
+- **Blueprints Catalog**: reusable OCI & Compose YAML templates (8 built-in presets: Minecraft Paper, Valheim, Factorio, PostgreSQL 16, Redis 7, Node.js 22, Python 3.12, Nginx + custom create/export)
+- **Yunexal OS Bootable ISO** (`distro/yunexal-os/`): Alpine musl + OpenRC installer (English default, optional Ukrainian) with 4 deployment profiles (`Panel only`, `Node only`, `Panel + Node`, `Lite`), Docker vs Podman guidance, and `ext4+prjquota` / `xfs+pquota` / `btrfs` disk setup (`./distro/yunexal-os/build-iso.sh`)
+
 ### Alpine + musl + OpenRC Distribution
 - Packaging scripts and service definitions live in `distro/alpine/`:
   - `distro/alpine/yunexal-panel.initd` — OpenRC service (`need net localmount docker`)
