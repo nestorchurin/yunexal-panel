@@ -4938,7 +4938,7 @@ dependencies = [
 
 [[package]]
 name = "yunexal-panel"
-version = "1.0.1"
+version = "0.6.0-beta.1"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",

@@ -1,6 +1,6 @@
 # Yunexal Panel
 
-> **v1.0.0** — Self-hosted server management platform built on Docker.
+> **v0.6.0-beta.1 (Open Beta)** — Self-hosted server management platform built on Docker.
 
 Built with **Rust + Axum**, **SQLite**, and **Bollard** (Docker SDK).  
 Templates and static assets are compiled into a single binary — no external runtime files needed.
@@ -214,7 +214,7 @@ Templates and static assets are compiled into a single binary — no external ru
 |---|---|
 | ✅ | Panel Settings — UFW, bandwidth, sidebar visibility, panel updates |
 | ✅ | API Keys — service API key for external integrations |
-| ✅ | Notifications — email / webhook alerts for events (container down, login, etc.) |
+| ✅ | Notifications — webhook alerts (Discord / Slack / custom JSON) for container down, high disk usage (≥ 90%), and user creation; email transport planned |
 | 🔜 | Themes — custom colour schemes and branding per installation |
 
 ### Other
@@ -252,7 +252,7 @@ sudo ./yunexal-setup
 ./yunexal-panel
 ```
 
-The SQLite database (`panel.db`) and `volumes/` directory are created automatically on first run.
+The SQLite database (`yunexal.db`) and `volumes/` directory are created automatically on first run.
 
 ---
 
@@ -386,6 +386,9 @@ COOKIE_SECRET=<128 hex chars>
 # Optional: service API key for third-party integrations
 # Can also be set in Admin Panel › Panel Settings › API Key
 YUNEXAL_API_KEY=<your-api-key>
+
+# Optional: force Secure flag on session cookies (auto-enabled behind HTTPS reverse proxy)
+# PANEL_SECURE_COOKIES=1
 ```
 
 Initial credentials are set by `yunexal-setup`.
@@ -395,7 +398,7 @@ Additional users and all panel settings are managed from the Admin Panel at `/ad
 
 ## Building from Source
 
-Requires **Rust 1.78+** — install via [rustup.rs](https://rustup.rs).
+Requires **Rust 1.85+** — install via [rustup.rs](https://rustup.rs).
 
 ```bash
 git clone https://github.com/nestorchurin/yunexal-panel.git
@@ -421,6 +424,8 @@ src/
 ├── lib.rs                # Library crate (shared between binaries)
 ├── state.rs              # AppState — DB pool, Docker client, login limiter state
 ├── auth.rs               # Session helpers, admin guard, RBAC checks, rate limiter
+├── path_guard.rs         # Symlink-aware path confinement, shell escaping, IP/UTF-8 guards
+├── notifications.rs      # SSRF-safe webhook dispatcher & background health/disk monitor
 ├── compose.rs            # Docker Compose YAML parser
 ├── password.rs           # Argon2id hash / verify
 ├── host.rs               # Host command abstraction (init-system detection)
@@ -474,7 +479,7 @@ static/                   # CSS, JS, icons — compiled into binary via rust-emb
 | Web framework | [Axum](https://github.com/tokio-rs/axum) 0.8 |
 | Async runtime | [Tokio](https://tokio.rs) |
 | Docker SDK | [Bollard](https://github.com/fussybeaver/bollard) 0.21 |
-| Database | SQLite via [SQLx](https://github.com/launchbadge/sqlx) 0.8 (WAL mode) |
+| Database | SQLite via [SQLx](https://github.com/launchbadge/sqlx) 0.9 (WAL mode, FK enforced) |
 | HTTP client | [reqwest](https://github.com/seanmonstar/reqwest) |
 | Templates | [Askama](https://github.com/djc/askama) 0.16 — compiled into binary |
 | Static assets | [rust-embed](https://github.com/pyros2097/rust-embed) — compiled into binary |

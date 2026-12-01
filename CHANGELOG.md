@@ -1,15 +1,42 @@
 # Changelog
 
-## [1.0.1b] - 2026-05-28
+## [0.6.0-beta.1] (Open Beta)
+
+> **Note:** Premature `1.0.x` tags were withdrawn so the project stays in Open Beta until full security, reliability, and release automation milestones are complete.
+
+### Security
+- **fix(rbac):** blocked non-`root` admins from resetting `root` or other privileged admin passwords (`POST /api/admin/users/{id}/set-password`).
+- **fix(rbac):** added privilege-ceiling enforcement in `POST /api/admin/roles/{name}/permissions` so admins cannot grant permissions above their own role.
+- **fix(rbac):** enforced `read` vs `write` modes in `require_admin` middleware (mutations require `write`; `/api/*` returns JSON 401/403 instead of HTML redirects).
+- **fix(rbac):** fixed broken SQL column in `db::get_admin_role_names` (`permission_key` → `permission`) and cleaned `role_permission_policy` on `delete_role`.
+- **fix(fs/sftp):** replaced path resolution across file manager and SFTP with symlink-aware `path_guard::resolve_confined_path` (blocks dangling symlinks, multi-level symlink escapes, and root deletion/rename).
+- **fix(sftp):** added per-IP brute-force rate limiting, read-only vs write access enforcement, global admin access, `MAX_SFTP_READ_LEN` (256 KiB) cap to prevent OOM DoS, handle cap (256), and SFTP audit logging.
+- **fix(ws):** enforced `console:write` on WebSocket `Text`/`Binary` stdin frames, audit-logged binary commands, fixed UTF-8 truncation panic, and added periodic session-revocation checks.
+- **fix(backups):** sanitized backup prefixes, added pre-wipe `.tar.gz` integrity & symlink/traversal validation, disabled Axum 2 MiB body limit on restore route (capped at 10 GiB), disabled host symlink following during backup creation, enforced per-server retention limits in scheduler, and added backup audit logs.
+- **fix(schedules):** enforced underlying server capabilities (`console:write`, `power:write`, `files:write`) on create/update/run-now and capped script steps/delays.
+- **fix(docker):** restricted Compose YAML host bind mounts to `root` and blocked sensitive host directories (`/`, `/etc`, `/proc`, `/sys`, `/dev`, `/boot`, `/root`, `docker.sock`).
+- **fix(auth):** hardened proxy IP extraction (`X-Real-IP` / rightmost untrusted `X-Forwarded-For` hop), auto-enabled `Secure` cookies behind HTTPS proxies (`X-Forwarded-Proto: https` or `PANEL_SECURE_COOKIES`), moved Argon2 hashing/verification off Tokio workers (`spawn_blocking`) with dummy timing defense, rate-limited `service-login`, fixed canonical username on UID service login, and capped `login_attempts` map size.
+- **fix(audit):** closed IP search oracle without `audit.view_ip`, applied role-hierarchy IP masking on global audit, redacted `service_api_key` and webhook tokens in audit logs, and broadened per-server audit matching.
+- **fix(ssrf):** added SSRF validation (blocking private/loopback/link-local/metadata IPs, internal hostnames, and HTTP redirects) on webhook settings and delivery.
+- **fix(updater):** restricted `POST /api/admin/updates/apply` to `root`, restricted URLs to GitHub release downloads, added SHA-256 verification against `SHA256SUMS.txt`, safe tar extraction, and ELF magic verification.
+- **fix(xss):** hardened `escHtml`/`escAttr` and eliminated inline `onclick` interpolation of dynamic strings across `admin.js`, `dashboard.js`, `schedules.js`, `backups.js`, `networking.js`, and `server_card.html`.
+
+### Added
+- **feat(notifications):** implemented real webhook notification delivery (Discord / Slack / custom JSON) for `notifications_on_user_create`, plus background monitor driving `notifications_on_server_down` (60 s poll) and `notifications_on_disk_high` (≥ 90%, 6 h cooldown).
+- **ci:** added GitHub Actions CI (`cargo test --locked`, `cargo clippy --all-targets --locked`) and automated static musl release workflow with `SHA256SUMS.txt`.
+- **test:** added 15 unit tests and 8 end-to-end HTTP integration tests covering RBAC, privilege boundaries, audit IP privacy, service-login, DB integrity fail-closed, SSRF, SFTP, backup validation, and path confinement.
 
 ### Fixed
+- **fix(db):** enabled SQLite `PRAGMA foreign_keys = ON` and 5 s busy timeout; transactionally cleaned dependent tables on server deletion; made `POST /api/admin/db-integrity` fail closed (503) if Docker is unreachable so a daemon outage cannot wipe the `servers` table.
+- **fix(docker):** preserved container metadata (`cmd`, `entrypoint`, `working_dir`, `user`, `hostname`, `exposed_ports`, `healthcheck`, `stop_signal`) and added safe rename-before-create rollback on recreate; made isolation `iptables`/`ip6tables` rules idempotent; fixed `chattr -R +P`, `--memory 0` reset, and non-fatal cleanup paths.
+- **fix(files):** removed hidden `.example`/`.test` filter, added 5 MiB editor size cap, isolated concurrent upload/chunk temp directories, fixed shell escaping (`sh_esc`), and added Alpine fallback for root-owned delete/rename.
+- **fix(privacy):** hid global user directory from non-admin server owners in `/api/servers/{id}/members` and hid webhook secrets/user table in `build_admin_template` from unauthorized roles.
+- **chore(repo):** removed committed 42.8 MB release binaries (`yunex-release/`) from git and aligned `package-github-release.sh` with `yunexal-panel-linux-x86_64.tar.gz` + `SHA256SUMS.txt`.
+
+### Previous Open Beta changes (merged from withdrawn 1.0.x draft)
 - **fix(console):** macro delete in the Command Macros modal now stays available when the container is stopped; only macro run actions are blocked.
 - **fix(console):** popular-macros hover panel now waits 500ms before hiding after mouse leave, so moving the cursor into the popup is reliable.
 - **fix(console):** bumped `console.js` cache-bust to `v=6` to ship the hotfix immediately.
-
-## [1.0.1] - 2026-05-28
-
-### Added
 - **feat(console):** command macro strip above the terminal with quick-run chips and a manage modal.
 - **feat(console):** per-server browser-stored command history with ArrowUp / ArrowDown recall and deduped submission history.
 - **feat(console):** autocomplete dropdown for terminal commands that combines macros and recent history, including custom project-specific commands saved by the user.
