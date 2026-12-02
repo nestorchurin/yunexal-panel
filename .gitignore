@@ -22,6 +22,8 @@
 /out/
 /frontend/node_modules/
 /sdk/ts/dist/
+__pycache__/
+*.pyc
 
 # Logs and temporary files
 *.log
