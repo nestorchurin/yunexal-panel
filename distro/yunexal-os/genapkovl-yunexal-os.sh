@@ -26,6 +26,7 @@ rc_add() {
 mkdir -p \
     "$tmp/etc/network" \
     "$tmp/etc/apk" \
+    "$tmp/etc/local.d" \
     "$tmp/opt/yunexal-os/bin" \
     "$tmp/opt/yunexal-os/initd" \
     "$tmp/usr/local/sbin" \
@@ -41,9 +42,7 @@ ID_LIKE=alpine
 PRETTY_NAME="Yunexal OS 0.6.0-beta.1 Live Installer (Alpine musl)"
 EOF
 
-cat > "$tmp/etc/issue" <<'EOF'
-Yunexal OS 0.6.0-beta.1 Live Installer (\l)
-EOF
+: > "$tmp/etc/issue"
 
 cat > "$tmp/etc/motd" <<'EOF'
 Yunexal OS 0.6.0-beta.1 Live Environment
@@ -53,10 +52,22 @@ EOF
 cat > "$tmp/etc/network/interfaces" <<'EOF'
 auto lo
 iface lo inet loopback
-
-auto eth0
-iface eth0 inet dhcp
 EOF
+
+# Bring up Ethernet + DHCP asynchronously so live boot never blocks tty1 installer startup.
+cat > "$tmp/etc/local.d/10-bg-net.start" <<'EOF'
+#!/bin/sh
+(
+    ip link set lo up 2>/dev/null || true
+    for _i in /sys/class/net/*; do
+        _n="${_i##*/}"
+        [ "$_n" = "lo" ] && continue
+        ip link set "$_n" up 2>/dev/null || true
+        udhcpc -b -q -i "$_n" >/dev/null 2>&1 || true
+    done
+) &
+EOF
+chmod 0755 "$tmp/etc/local.d/10-bg-net.start"
 
 cat > "$tmp/etc/apk/repositories" <<'EOF'
 https://dl-cdn.alpinelinux.org/alpine/latest-stable/main
@@ -107,7 +118,7 @@ rc_add hostname boot
 rc_add bootmisc boot
 rc_add syslog boot
 
-rc_add networking default
+rc_add local default
 
 rc_add mount-ro shutdown
 rc_add killprocs shutdown

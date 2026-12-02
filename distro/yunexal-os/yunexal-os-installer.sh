@@ -61,7 +61,7 @@ hr() { printf "${C_DIM}───────────────────
 header() {
     clear 2>/dev/null || true
     printf "\n"
-    printf "${C_ACC}  YUNEXAL OS INSTALLER${C_RST}  ${C_DIM}v%s · Alpine musl · OpenRC · x86_64${C_RST}\n" "$VERSION"
+    printf "${C_ACC}  YUNEXAL OS INSTALLER${C_RST}  ${C_DIM}v%s · Alpine musl · OpenRC · x86_64 · Ctrl+Alt+F2 shell${C_RST}\n" "$VERSION"
     hr
     printf "\n"
 }
@@ -392,6 +392,14 @@ perform_install() {
         ip link set "$NET_IFACE" up || true
         udhcpc -i "$NET_IFACE" -q -n 2>/dev/null || true
     fi
+
+    # 1b. Ensure partitioning & filesystem tools are present in live RAM
+    echo "==> Preparing disk & filesystem tools in live environment"
+    LIVE_PKGS="gptfdisk dosfstools e2fsprogs util-linux grub grub-efi efibootmgr"
+    [ "$DATA_FS" = "xfs" ]   && LIVE_PKGS="$LIVE_PKGS xfsprogs"
+    [ "$DATA_FS" = "btrfs" ] && LIVE_PKGS="$LIVE_PKGS btrfs-progs"
+    apk update >/dev/null
+    apk add --no-cache $LIVE_PKGS >/dev/null
 
     # 2. Partition disk (GPT: BIOS boot 2M + EFI 512M + Root/Data remainder)
     echo "==> Partitioning ${TARGET_DISK} (GPT hybrid UEFI+BIOS)"

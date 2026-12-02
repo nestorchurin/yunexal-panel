@@ -65,40 +65,29 @@ KERNEL_FLAVOR="lts"
 YUNEXAL_RELEASE_DIR="${RELEASE_DIR}" \
     sh "${ROOT_DIR}/distro/yunexal-os/genapkovl-yunexal-os.sh" "yunexal-os" "${WORK_DIR}/tree"
 
-echo "==> Step 5: Configure GRUB (UEFI) & syslinux (BIOS) boot menus (kernel=${KERNEL_FLAVOR})"
+echo "==> Step 5: Configure instant-boot GRUB (UEFI) & syslinux (BIOS) (kernel=${KERNEL_FLAVOR})"
 cat > "${WORK_DIR}/tree/boot/grub/grub.cfg" <<EOF
-set timeout=3
+set timeout_style=hidden
+set timeout=0
 set default=0
 
-menuentry "Yunexal OS ${VERSION} Installer (VGA)" {
-    linux /boot/vmlinuz-${KERNEL_FLAVOR} modules=loop,squashfs,sd-mod,usb-storage quiet console=tty1
-    initrd /boot/initramfs-${KERNEL_FLAVOR}
-}
-
-menuentry "Yunexal OS ${VERSION} Installer (Serial ttyS0)" {
-    linux /boot/vmlinuz-${KERNEL_FLAVOR} modules=loop,squashfs,sd-mod,usb-storage console=tty0 console=ttyS0,115200n8
+menuentry "Yunexal OS ${VERSION} Installer" {
+    linux /boot/vmlinuz-${KERNEL_FLAVOR} modules=loop,squashfs,sd-mod,usb-storage quiet loglevel=0 console=ttyS0,115200n8 console=tty1
     initrd /boot/initramfs-${KERNEL_FLAVOR}
 }
 EOF
 
 cat > "${WORK_DIR}/tree/boot/syslinux/syslinux.cfg" <<EOF
-TIMEOUT 30
-PROMPT 1
+TIMEOUT 1
+PROMPT 0
 DEFAULT yunexal
 
 LABEL yunexal
-MENU LABEL Yunexal OS ${VERSION} Installer (VGA)
+MENU LABEL Yunexal OS ${VERSION} Installer
 KERNEL /boot/vmlinuz-${KERNEL_FLAVOR}
 INITRD /boot/initramfs-${KERNEL_FLAVOR}
 FDTDIR /boot/dtbs-${KERNEL_FLAVOR}
-APPEND modules=loop,squashfs,sd-mod,usb-storage quiet console=tty1
-
-LABEL serial
-MENU LABEL Yunexal OS ${VERSION} Installer (Serial ttyS0)
-KERNEL /boot/vmlinuz-${KERNEL_FLAVOR}
-INITRD /boot/initramfs-${KERNEL_FLAVOR}
-FDTDIR /boot/dtbs-${KERNEL_FLAVOR}
-APPEND modules=loop,squashfs,sd-mod,usb-storage console=tty0 console=ttyS0,115200n8
+APPEND modules=loop,squashfs,sd-mod,usb-storage quiet loglevel=0 console=ttyS0,115200n8 console=tty1
 EOF
 
 echo "==> Step 6: Repack hybrid BIOS + UEFI ISO via xorriso"
