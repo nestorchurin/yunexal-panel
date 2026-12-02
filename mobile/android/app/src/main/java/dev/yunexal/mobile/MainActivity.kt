@@ -36,7 +36,9 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import java.util.UUID
 
@@ -67,7 +69,7 @@ class MainActivity : AppCompatActivity() {
 
         window.statusBarColor = COLOR_SURFACE
         window.navigationBarColor = COLOR_BG
-        WindowCompat.setDecorFitsSystemWindows(window, true)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         WindowInsetsControllerCompat(window, window.decorView).apply {
             isAppearanceLightStatusBars = false
             isAppearanceLightNavigationBars = false
@@ -111,15 +113,23 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        // Top control bar
+        // Top control bar wrapped in a status-bar-inset container
+        val topBarContainer = FrameLayout(this).apply {
+            setBackgroundColor(COLOR_SURFACE)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
+
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(COLOR_SURFACE)
-            setPadding(dp(12), dp(8), dp(10), dp(8))
-            layoutParams = LinearLayout.LayoutParams(
+            setPadding(dp(12), dp(6), dp(10), dp(6))
+            layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(48),
+                dp(44),
             )
         }
 
@@ -162,7 +172,8 @@ class MainActivity : AppCompatActivity() {
         )
 
         topBar.addView(makeTopButton("Hosts") { showHostsDialog() })
-        root.addView(topBar)
+        topBarContainer.addView(topBar)
+        root.addView(topBarContainer)
 
         // 1px hairline border
         root.addView(
@@ -210,6 +221,19 @@ class MainActivity : AppCompatActivity() {
         contentFrame.addView(errorOverlay)
 
         root.addView(contentFrame)
+
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, windowInsets ->
+            val insets = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or
+                    WindowInsetsCompat.Type.displayCutout() or
+                    WindowInsetsCompat.Type.ime(),
+            )
+            topBarContainer.setPadding(insets.left, insets.top, insets.right, 0)
+            contentFrame.setPadding(insets.left, 0, insets.right, insets.bottom)
+            WindowInsetsCompat.CONSUMED
+        }
+        ViewCompat.requestApplyInsets(root)
+
         return root
     }
 
@@ -472,7 +496,7 @@ class MainActivity : AppCompatActivity() {
             container.addView(scroll)
         }
 
-        dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        dialog = AlertDialog.Builder(this, androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert)
             .setTitle("Yunexal Panels")
             .setView(container)
             .setPositiveButton("+ Add Host") { _, _ ->
@@ -509,7 +533,7 @@ class MainActivity : AppCompatActivity() {
         form.addView(urlInput)
         form.addView(tlsCheckbox)
 
-        val builder = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        val builder = AlertDialog.Builder(this, androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert)
             .setTitle(if (existing == null) "Add Yunexal Panel" else "Edit Panel")
             .setView(form)
             .setCancelable(!mandatoryFirstSetup)

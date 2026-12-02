@@ -11,7 +11,7 @@ android {
         applicationId = "dev.yunexal.mobile"
         minSdk = 26
         targetSdk = 35
-        versionCode = 60
+        versionCode = 62
         versionName = System.getenv("YUNEXAL_VERSION") ?: "0.6.0-beta.1"
     }
 
