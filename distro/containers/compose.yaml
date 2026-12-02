@@ -1,0 +1,58 @@
+# Yunexal 2.0 OCI Compose stack (works with both `docker compose` and `podman compose`).
+# Profiles:
+#   docker compose --profile lite up -d      # Single-host panel + direct local socket
+#   docker compose --profile panel up -d     # Control plane only (no local runtime socket)
+#   docker compose --profile node up -d      # Node daemon only (Docker or Podman socket)
+#   docker compose --profile hybrid up -d    # Panel + local yunexal-node together
+
+services:
+  yunexal-panel-lite:
+    image: ${YUNEXAL_REGISTRY:-ghcr.io/nestorchurin}/yunexal-panel:${YUNEXAL_VERSION:-0.6.0-beta.1}
+    profiles: ["lite"]
+    restart: unless-stopped
+    ports:
+      - "${PANEL_HTTP_PORT:-3000}:3000"
+      - "${SFTP_PORT:-2022}:2022"
+    environment:
+      PANEL_PORT: "3000"
+      PANEL_MODE: "lite"
+      CONTAINER_ENGINE: "${CONTAINER_ENGINE:-docker}"
+      COOKIE_SECRET: "${COOKIE_SECRET:?Generate with openssl rand -hex 64}"
+    volumes:
+      - ${CONTAINER_SOCKET:-/var/run/docker.sock}:${CONTAINER_SOCKET:-/var/run/docker.sock}
+      - yunexal-data:/opt/yunexal-panel
+      - /var/lib/yunexal/volumes:/var/lib/yunexal/volumes
+
+  yunexal-panel:
+    image: ${YUNEXAL_REGISTRY:-ghcr.io/nestorchurin}/yunexal-panel:${YUNEXAL_VERSION:-0.6.0-beta.1}
+    profiles: ["panel", "hybrid"]
+    restart: unless-stopped
+    ports:
+      - "${PANEL_HTTP_PORT:-3000}:3000"
+    environment:
+      PANEL_PORT: "3000"
+      PANEL_MODE: "panel"
+      COOKIE_SECRET: "${COOKIE_SECRET:?Generate with openssl rand -hex 64}"
+    volumes:
+      - yunexal-data:/opt/yunexal-panel
+
+  yunexal-node:
+    image: ${YUNEXAL_REGISTRY:-ghcr.io/nestorchurin}/yunexal-node:${YUNEXAL_VERSION:-0.6.0-beta.1}
+    profiles: ["node", "hybrid"]
+    restart: unless-stopped
+    ports:
+      - "${NODE_PORT:-8443}:8443"
+    environment:
+      NODE_UID: "${NODE_UID:?Copy from Panel -> Admin -> Nodes}"
+      NODE_TOKEN: "${NODE_TOKEN:?Copy from Panel -> Admin -> Nodes}"
+      PANEL_URL: "${PANEL_URL:-http://yunexal-panel:3000}"
+      NODE_CONNECTION_MODE: "${NODE_CONNECTION_MODE:-tunnel}"
+      CONTAINER_ENGINE: "${CONTAINER_ENGINE:-docker}"
+      CONTAINER_SOCKET: "${CONTAINER_SOCKET:-/var/run/docker.sock}"
+      NODE_DATA_DIR: "/var/lib/yunexal/volumes"
+    volumes:
+      - ${CONTAINER_SOCKET:-/var/run/docker.sock}:${CONTAINER_SOCKET:-/var/run/docker.sock}
+      - /var/lib/yunexal/volumes:/var/lib/yunexal/volumes
+
+volumes:
+  yunexal-data:

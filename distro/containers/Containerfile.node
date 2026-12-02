@@ -1,0 +1,29 @@
+# syntax=docker/dockerfile:1
+# Headless Yunexal Node daemon image for Docker and Podman hosts.
+FROM alpine:3.21
+
+RUN apk add --no-cache \
+    ca-certificates \
+    tzdata \
+    iproute2 \
+    iptables \
+    util-linux \
+    coreutils \
+    curl
+
+WORKDIR /opt/yunexal-node
+RUN mkdir -p /var/lib/yunexal/volumes
+
+COPY yunexal-node /opt/yunexal-node/yunexal-node
+RUN chmod 0755 /opt/yunexal-node/yunexal-node
+
+ENV NODE_LISTEN=0.0.0.0:8443 \
+    NODE_CONNECTION_MODE=tunnel \
+    CONTAINER_ENGINE=auto \
+    NODE_DATA_DIR=/var/lib/yunexal/volumes
+
+EXPOSE 8443 2022
+
+VOLUME ["/var/lib/yunexal/volumes"]
+
+ENTRYPOINT ["/opt/yunexal-node/yunexal-node"]

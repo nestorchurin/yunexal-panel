@@ -165,7 +165,25 @@ Built with **Rust + Axum**, **SQLite**, **Bollard** (Docker SDK), and an embedde
 - **Distributed Panel + Node (`yunexal-node`)**: manage local containers (`PANEL_MODE=lite`), run a pure control plane without a local engine (`PANEL_MODE=panel`), or run multi-node clusters (`direct` HTTP/WS `:8443` or NAT-friendly outbound WebSocket `reverse-tunnel`)
 - **Docker + Podman Support**: run Docker (`/var/run/docker.sock`) or rootful Podman (`/run/podman/podman.sock`) per node in the same mixed cluster
 - **Blueprints Catalog**: reusable OCI & Compose YAML templates (8 built-in presets: Minecraft Paper, Valheim, Factorio, PostgreSQL 16, Redis 7, Node.js 22, Python 3.12, Nginx + custom create/export)
-- **Yunexal OS Bootable ISO** (`distro/yunexal-os/`): Alpine musl + OpenRC installer (English default, optional Ukrainian) with 4 deployment profiles (`Panel only`, `Node only`, `Panel + Node`, `Lite`), Docker vs Podman guidance, and `ext4+prjquota` / `xfs+pquota` / `btrfs` disk setup (`./distro/yunexal-os/build-iso.sh`)
+- **Yunexal OS Bootable ISO** (`distro/yunexal-os/`): Alpine musl + OpenRC installer (English default, optional Ukrainian, instant-boot in ~6 s) with 4 deployment profiles (`Panel only`, `Node only`, `Panel + Node`, `Lite`), Docker vs Podman guidance, and `ext4+prjquota` / `xfs+pquota` / `btrfs` disk setup (`./distro/yunexal-os/build-iso.sh`)
+
+### Local Revision Packaging (`scripts/release/pack-release.sh`)
+One local orchestrator packages a complete signed revision on your own build host into `out/releases/v<version>/`:
+- **Static musl + OpenRC archives** (`x86_64`, `aarch64`): `yunexal-panel`, `yunexal-node`, `yunexal-setup`, OpenRC scripts, `yunexal-ctl`
+- **Dynamic glibc + systemd archives** (`x86_64`, `aarch64`): binaries + `systemd` units
+- **OCI images (Docker & Podman)** (`distro/containers/`): `yunexal-panel` + `yunexal-node` `.tar.gz` + `compose.yaml` (optional `--oci-push`)
+- **Proxmox LXC Alpine OpenRC rootfs** (`distro/proxmox-lxc/`): `yunexal-lxc-alpine-<ver>-<arch>.tar.xz`
+- **Yunexal OS Bootable ISO**: `iso-virt` (~88 MB) and `iso-standard` (~370 MB bare-metal)
+- **TypeScript SDK tarball**: `@yunexal/panel-sdk` `.tgz`
+- **Experimental Android APK** (`mobile/android/`): best-effort WebView wrapper (skipped cleanly if `ANDROID_HOME` is absent)
+- **Integrity, SBOM & Signing**: CycloneDX 1.5 `sbom-cyclonedx.json`, `SHA256SUMS.txt`, `manifest.json`, and cryptographic signatures via `minisign` / `cosign` / `openssl` (`./scripts/release/bump-version.sh <ver>` bumps all manifests synchronously)
+
+```bash
+./scripts/release/pack-release.sh \
+  --targets musl,glibc,oci,lxc,iso-virt,sdk,android \
+  --arch x86_64 \
+  --sign minisign
+```
 
 ### Alpine + musl + OpenRC Distribution
 - Packaging scripts and service definitions live in `distro/alpine/`:

@@ -1,0 +1,32 @@
+# syntax=docker/dockerfile:1
+# Works with both Docker (`docker build`) and Podman (`podman build`).
+FROM alpine:3.21
+
+ARG TARGETARCH=amd64
+
+RUN apk add --no-cache \
+    ca-certificates \
+    tzdata \
+    iproute2 \
+    iptables \
+    util-linux \
+    coreutils \
+    sqlite \
+    curl
+
+WORKDIR /opt/yunexal-panel
+RUN mkdir -p /opt/yunexal-panel /var/lib/yunexal/volumes
+
+COPY yunexal-panel /opt/yunexal-panel/yunexal-panel
+COPY yunexal-setup /opt/yunexal-panel/yunexal-setup
+RUN chmod 0755 /opt/yunexal-panel/yunexal-panel /opt/yunexal-panel/yunexal-setup
+
+ENV PANEL_PORT=3000 \
+    PANEL_MODE=lite \
+    CONTAINER_ENGINE=auto
+
+EXPOSE 3000 2022
+
+VOLUME ["/opt/yunexal-panel/data", "/var/lib/yunexal/volumes"]
+
+ENTRYPOINT ["/opt/yunexal-panel/yunexal-panel"]

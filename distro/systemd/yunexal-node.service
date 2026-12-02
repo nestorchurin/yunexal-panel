@@ -1,0 +1,16 @@
+[Unit]
+Description=Yunexal Node Container Daemon (Docker & Podman)
+After=network-online.target docker.service podman.socket
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/yunexal-panel
+EnvironmentFile=/opt/yunexal-panel/node.env
+ExecStart=/opt/yunexal-panel/yunexal-node
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
